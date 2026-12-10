@@ -2387,19 +2387,30 @@ import { FIREBASE_CONFIG } from "./firebase-config.js";
       rows[k] = rows[k].filter(function (row) { return row.cells.some(function (c) { return c.occs.length || c.done.length; }); });
       rows[k].sort(function (a, b) { return a.r.name.localeCompare(b.r.name, "it"); });
     });
-    var actualIncome = months.map(function (m) { return totalOf(incomesForMonth(m)); });
-    var actualExpense = months.map(function (m) { return totalOf(expensesForMonth(m)); });
-    var income = [], expense = [], net = [], running = [], balance = fcState.start;
+    // Un movimento con data futura è "in programma" anche se già inserito.
+    var today = todayISO();
+    function sumRegistered(kind, scheduled) {
+      return months.map(function (m, i) {
+        return registered[kind].filter(function (x) { return x.idx === i && (x.tx.date > today) === scheduled; })
+          .reduce(function (t, x) { return t + (Number(x.tx.amount) || 0); }, 0);
+      });
+    }
+    var actualIncome = sumRegistered("income", false), actualExpense = sumRegistered("expense", false);
+    var schedIncome = sumRegistered("income", true), schedExpense = sumRegistered("expense", true);
+    var planIncome = [], planExpense = [], income = [], expense = [], net = [], running = [], balance = fcState.start;
     months.forEach(function (m, i) {
-      var inc = actualIncome[i], exp = actualExpense[i];
-      rows.income.forEach(function (row) { inc += row.cells[i].total; });
-      rows.expense.forEach(function (row) { exp += row.cells[i].total; });
+      var pin = 0, pout = 0;
+      rows.income.forEach(function (row) { pin += row.cells[i].total; });
+      rows.expense.forEach(function (row) { pout += row.cells[i].total; });
+      pin += schedIncome[i]; pout += schedExpense[i];
+      planIncome.push(pin); planExpense.push(pout);
+      var inc = actualIncome[i] + pin, exp = actualExpense[i] + pout;
       income.push(inc); expense.push(exp); net.push(inc - exp);
       balance += inc - exp;
       running.push(balance);
     });
     return { months: months, rows: rows, byId: byId, registered: registered, actualIncome: actualIncome, actualExpense: actualExpense,
-      income: income, expense: expense, net: net, running: running };
+      schedIncome: schedIncome, schedExpense: schedExpense, planIncome: planIncome, planExpense: planExpense, today: today, income: income, expense: expense, net: net, running: running };
   }
 
   function fcToolbarHtml() {
@@ -2409,7 +2420,7 @@ import { FIREBASE_CONFIG } from "./firebase-config.js";
       '</select></label>' +
       '<label class="fc-field">Saldo di partenza <span class="fc-eur">€</span>' +
         '<input type="text" class="fc-start" id="fcStart" inputmode="decimal" autocomplete="off" value="' + (fcState.start ? formatAmountInput(fcState.start) : "") + '" placeholder="0"></label>' +
-      '<label class="fc-field fc-check-field"><input type="checkbox" id="fcShowReg"' + (fcState.showRegistered ? " checked" : "") + '> Elenca i movimenti registrati</label>' +
+      '<label class="fc-field fc-check-field"><input type="checkbox" id="fcShowReg"' + (fcState.showRegistered ? " checked" : "") + '> Elenca i movimenti effettuati</label>' +
       '<span class="fc-hint">Si basa sulle ricorrenti attive e sui movimenti già registrati. Tocca una scadenza per modificarla.</span>' +
       '</div>';
   }
@@ -2452,9 +2463,9 @@ import { FIREBASE_CONFIG } from "./firebase-config.js";
       }).join("");
     }
     // Un movimento registrato per riga, nel suo mese.
-    function registeredRows(kind) {
-      var items = fc.registered[kind];
-      if (!items.length) return '<tr class="fc-actual"><th class="fc-name" scope="row">Nessun movimento registrato</th>' + fc.months.map(function () { return '<td class="fc-num fc-empty"></td>'; }).join("") + '</tr>';
+    function registeredRows(kind, scheduled) {
+      var items = fc.registered[kind].filter(function (x) { return (x.tx.date > fc.today) === scheduled; });
+      if (!items.length) return scheduled ? "" : '<tr class="fc-actual"><th class="fc-name" scope="row">Nessun movimento effettuato</th>' + fc.months.map(function () { return '<td class="fc-num fc-empty"></td>'; }).join("") + '</tr>';
       return items.map(function (x) {
         var cat = catByslug(x.tx.category);
         var cells = fc.months.map(function (m, i) {
@@ -2472,16 +2483,35 @@ import { FIREBASE_CONFIG } from "./firebase-config.js";
       return '<tr class="fc-actual"><th class="fc-name" scope="row">' + label + '</th>' +
         list.map(function (v) { return '<td class="fc-num num">' + (v > 0 ? formatMoney(v) : "—") + '</td>'; }).join("") + '</tr>';
     }
-    function registeredBlock(kind, label, totals) {
-      return fcState.showRegistered ? registeredRows(kind) : actualRow(label, totals);
+    function emptyRow(label) {
+      return '<tr class="fc-actual"><th class="fc-name" scope="row">' + label + '</th>' + fc.months.map(function () { return '<td class="fc-num fc-empty"></td>'; }).join("") + '</tr>';
     }
-    function section(label) { return '<tr class="fc-section"><th class="fc-name" colspan="' + (fc.months.length + 1) + '">' + label + '</th></tr>'; }
+    // In programma: scadenze delle ricorrenti + movimenti già inseriti con data futura.
+    function plannedBlock(kind, scheduledTotals) {
+      var scheduled = fcState.showRegistered ? registeredRows(kind, true)
+        : scheduledTotals.some(function (v) { return v > 0; }) ? actualRow("Movimenti già inseriti", scheduledTotals) : "";
+      return (fc.rows[kind].length || scheduled) ? itemRows(kind) + scheduled : emptyRow("Nessuna scadenza in programma");
+    }
+    function registeredBlock(kind, totals) {
+      return fcState.showRegistered ? registeredRows(kind, false) : actualRow("Movimenti effettuati", totals);
+    }
+    var cols = fc.months.length + 1;
+    function section(label) { return '<tr class="fc-section"><th class="fc-name" colspan="' + cols + '">' + label + '</th></tr>'; }
+    function subsection(label) { return '<tr class="fc-subsection"><th class="fc-name" colspan="' + cols + '">' + label + '</th></tr>'; }
     function signed(v) { return '<span class="' + signClass(v) + '">' + signedMoney(v) + '</span>'; }
+    function diff(a, b) { return a.map(function (v, i) { return v - b[i]; }); }
     return '<div class="card table-card"><div class="fc-scroll"><table class="fc-table"><thead><tr><th class="fc-name"></th>' +
       fc.months.map(function (m) { return '<th class="fc-num">' + fcMonthLabel(m) + '</th>'; }).join("") + '</tr></thead><tbody>' +
-      section("Entrate") + itemRows("income") + registeredBlock("income", "Già registrate", fc.actualIncome) +
+      section("In programma") +
+      subsection("Entrate") + plannedBlock("income", fc.schedIncome) + sumRow("Totale entrate in programma", fc.planIncome.map(formatMoney)) +
+      subsection("Uscite") + plannedBlock("expense", fc.schedExpense) + sumRow("Totale uscite in programma", fc.planExpense.map(formatMoney)) +
+      sumRow("Saldo in programma", diff(fc.planIncome, fc.planExpense).map(signed), "fc-net") +
+      section("Effettuate") +
+      subsection("Entrate") + registeredBlock("income", fc.actualIncome) + sumRow("Totale entrate effettuate", fc.actualIncome.map(formatMoney)) +
+      subsection("Uscite") + registeredBlock("expense", fc.actualExpense) + sumRow("Totale uscite effettuate", fc.actualExpense.map(formatMoney)) +
+      sumRow("Saldo effettuato", diff(fc.actualIncome, fc.actualExpense).map(signed), "fc-net") +
+      section("Totale del mese") +
       sumRow("Totale entrate", fc.income.map(formatMoney)) +
-      section("Uscite") + itemRows("expense") + registeredBlock("expense", "Già registrate", fc.actualExpense) +
       sumRow("Totale uscite", fc.expense.map(formatMoney)) +
       sumRow("Saldo del mese", fc.net.map(signed), "fc-net") +
       sumRow("Saldo progressivo", fc.running.map(signed), "fc-running") +
@@ -2498,20 +2528,27 @@ import { FIREBASE_CONFIG } from "./firebase-config.js";
             '<span class="num' + (allSkipped ? " fc-skipped" : "") + '">' + (kind === "income" ? "+" : "−") + formatMoney(allSkipped ? c.occs[0].amount : c.total) + '</span></button>';
         }).join("");
       }
-      function registeredLines(kind) {
-        return fc.registered[kind].filter(function (x) { return x.idx === i; }).map(function (x) {
+      function registeredLines(kind, scheduled) {
+        return fc.registered[kind].filter(function (x) { return x.idx === i && (x.tx.date > fc.today) === scheduled; }).map(function (x) {
           var cat = catByslug(x.tx.category);
           return '<button type="button" class="fc-line fc-reg-line" data-tx="' + escapeHtml(x.tx.id) + '" data-kind="' + kind + '">' +
             '<span class="fc-line-name"><span class="fc-reg-date">' + escapeHtml(formatShortDate(x.tx.date)) + '</span>' + escapeHtml(x.tx.note || cat.name) + '</span>' +
             '<span class="num">' + (kind === "income" ? "+" : "−") + formatMoney(x.tx.amount) + '</span></button>';
         }).join("");
       }
-      var regIn = registeredLines("income"), regOut = registeredLines("expense");
-      var extra = (regIn || regOut ? '<div class="fc-line static fc-sub"><span class="fc-line-name">Già registrati</span></div>' + regIn + regOut : "");
+      var planIn = lines("income") + registeredLines("income", true), planOut = lines("expense") + registeredLines("expense", true);
+      var regIn = registeredLines("income", false), regOut = registeredLines("expense", false);
+      function sub(label, value) {
+        return '<div class="fc-line static fc-sub"><span class="fc-line-name">' + label + '</span><span class="num ' + signClass(value) + '">' + signedMoney(value) + '</span></div>';
+      }
+      var planNet = fc.planIncome[i] - fc.planExpense[i], doneNet = fc.actualIncome[i] - fc.actualExpense[i];
       return '<details class="card fc-card"' + (i === 0 ? " open" : "") + '><summary><span class="fc-card-month">' + escapeHtml(capitalize(formatMonthLabel(m))) + '</span>' +
         '<span class="fc-card-net num ' + signClass(fc.net[i]) + '">' + signedMoney(fc.net[i]) + '</span></summary>' +
-        '<div class="fc-card-body"><div class="fc-line static total"><span class="fc-line-name">Entrate</span><span class="num">' + formatMoney(fc.income[i]) + '</span></div>' + lines("income") +
-        '<div class="fc-line static total"><span class="fc-line-name">Uscite</span><span class="num">' + formatMoney(fc.expense[i]) + '</span></div>' + lines("expense") + extra +
+        '<div class="fc-card-body">' +
+        sub("In programma", planNet) + (planIn || planOut ? planIn + planOut : '<div class="fc-line static"><span class="fc-line-name">Nessuna scadenza</span></div>') +
+        sub("Effettuate", doneNet) + (regIn || regOut ? regIn + regOut : '<div class="fc-line static"><span class="fc-line-name">Nessun movimento</span></div>') +
+        '<div class="fc-line static total fc-totals"><span class="fc-line-name">Entrate</span><span class="num">' + formatMoney(fc.income[i]) + '</span></div>' +
+        '<div class="fc-line static total"><span class="fc-line-name">Uscite</span><span class="num">' + formatMoney(fc.expense[i]) + '</span></div>' +
         '<div class="fc-line static total"><span class="fc-line-name">Saldo progressivo</span><span class="num ' + signClass(fc.running[i]) + '">' + signedMoney(fc.running[i]) + '</span></div></div></details>';
     }).join("");
   }
