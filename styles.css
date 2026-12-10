@@ -663,6 +663,50 @@ nav.tabbar{
 .import-errors{ margin: 4px 0 12px; padding-left: 18px; font-size: 12.5px; color: var(--ink-secondary); line-height: 1.6; }
 .detail-row .negative{ color: var(--critical); }
 
+
+/* ---------- Ricorrenti: campi nuovi dei form e previsione ---------- */
+.tab-btn.wide-only{ display: none; }
+.field-select{
+  width: 100%; border: 1px solid var(--border); background: var(--page); color: var(--ink);
+  border-radius: 12px; padding: 12px 13px; font-size: 16px;
+}
+.field-hint{ margin-top: 6px; font-size: 12px; line-height: 1.45; color: var(--ink-muted); }
+.fc-back{ margin: 0 0 10px; }
+.fc-toolbar{ display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px; margin-bottom: 14px; }
+.fc-field{ display: flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 600; color: var(--ink-secondary); }
+.fc-field .tx-select, .fc-start{
+  height: 38px; border: 1px solid var(--border); background: var(--surface); color: var(--ink);
+  border-radius: 10px; font-size: 14px; padding: 0 10px;
+}
+.fc-start{ width: 110px; text-align: right; font-family: var(--font-mono); }
+.fc-eur{ margin-right: -4px; color: var(--ink-muted); font-weight: 500; }
+.fc-hint{ flex: 1 1 260px; font-size: 12.5px; color: var(--ink-muted); line-height: 1.45; }
+.fc-card{ padding: 0; margin-bottom: 10px; }
+.fc-card + .fc-card{ margin-top: 0; }
+.fc-card summary{
+  list-style: none; display: flex; justify-content: space-between; align-items: center;
+  padding: 15px 18px; cursor: pointer;
+}
+.fc-card summary::-webkit-details-marker{ display: none; }
+.fc-card summary::after{ content: "▾"; margin-left: 10px; color: var(--ink-muted); transition: transform 0.15s; }
+.fc-card[open] summary::after{ transform: rotate(180deg); }
+.fc-card summary > .fc-card-net{ margin-left: auto; font-weight: 600; font-size: 15px; }
+.fc-card-month{ font-family: var(--font-display); font-weight: 600; font-size: 15px; }
+.fc-card-net.positive{ color: var(--success-text); }
+.fc-card-net.negative{ color: var(--critical); }
+.fc-card-body{ padding: 0 18px 12px; border-top: 1px solid var(--border); }
+.fc-line{
+  display: flex; justify-content: space-between; gap: 12px; width: 100%; padding: 9px 0;
+  border: none; background: none; font: inherit; font-size: 13.5px; color: var(--ink); text-align: left;
+}
+button.fc-line{ cursor: pointer; padding-left: 12px; color: var(--ink-secondary); }
+.fc-line.static.total{ font-weight: 700; color: var(--ink); padding-top: 12px; }
+.fc-line.static:not(.total){ padding-left: 12px; color: var(--ink-muted); }
+.fc-line-name{ min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fc-line .negative{ color: var(--critical); }
+.fc-line .positive{ color: var(--success-text); }
+.fc-skipped{ text-decoration: line-through; color: var(--ink-muted); }
+
 /* ---------- Tablet: barra laterale a icone ---------- */
 @media (min-width: 768px){
   :root{ --sidebar-w: 84px; --content-max: 960px; }
@@ -876,6 +920,36 @@ nav.tabbar{
   .budget-grid .budget-row{ align-content: start; }
   .budget-grid .budget-row-head{ margin-bottom: 0; }
   .budget-grid .budget-meter{ grid-column: 1 / -1; }
+
+
+  /* ---------- Previsione (matrice) ---------- */
+  .tab-btn.wide-only{ display: flex; }
+  .fc-chart-panel{ margin-bottom: 16px; padding: 18px 20px; }
+  .fc-scroll{ overflow-x: auto; }
+  table.fc-table{ border-collapse: separate; border-spacing: 0; width: 100%; font-size: 13px; }
+  .fc-table th, .fc-table td{ padding: 8px 10px; border-top: 1px solid var(--border); white-space: nowrap; }
+  .fc-table thead th{ border-top: none; font-size: 11.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: var(--ink-muted); text-align: right; background: var(--surface); }
+  .fc-table .fc-name{
+    position: sticky; left: 0; z-index: 1; min-width: 180px; max-width: 240px; overflow: hidden; text-overflow: ellipsis;
+    text-align: left; font-weight: 600; background: var(--surface); border-right: 1px solid var(--border);
+  }
+  .fc-table .fc-name .cat-dot{ display: inline-block; margin-right: 8px; vertical-align: middle; }
+  .fc-table .fc-num{ min-width: 88px; text-align: right; font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+  .fc-table td.fc-empty{ color: var(--ink-muted); }
+  .fc-table td.changed{ background: var(--accent-wash); }
+  .fc-section .fc-name{ background: var(--page); font-size: 11.5px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--ink-secondary); max-width: none; }
+  .fc-actual th, .fc-actual td{ color: var(--ink-muted); font-weight: 500; }
+  .fc-sum th, .fc-sum td{ font-weight: 700; border-top: 2px solid var(--border); }
+  .fc-net th, .fc-net td, .fc-running th, .fc-running td{ border-top: 1px solid var(--border); }
+  .fc-sum .positive{ color: var(--success-text); }
+  .fc-sum .negative{ color: var(--critical); }
+  .fc-cell{
+    position: relative; display: inline-flex; align-items: center; justify-content: flex-end; gap: 4px;
+    width: 100%; border: none; background: none; padding: 2px 0; font: inherit; color: inherit; cursor: pointer; border-radius: 6px;
+  }
+  .fc-cell:hover{ background: var(--border); }
+  .fc-mult{ font-size: 11px; color: var(--ink-muted); }
+  .fc-dot{ width: 6px; height: 6px; border-radius: 50%; background: var(--accent); flex: none; }
 
   /* ---------- Ricorrenti ---------- */
   .rec-cols{ display: grid; grid-template-columns: minmax(0, 1fr); gap: 0 24px; align-items: start; }

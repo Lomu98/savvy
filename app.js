@@ -576,7 +576,7 @@ import { FIREBASE_CONFIG } from "./firebase-config.js";
     resizeTimer = setTimeout(function () {
       if (window.innerWidth === lastChartWidth) return;
       lastChartWidth = window.innerWidth;
-      if (isWide() && state.currentView === "stats") renderStats();
+      if (isWide() && (state.currentView === "stats" || state.currentView === "forecast")) renderCurrentView();
     }, 150);
   });
 
@@ -599,6 +599,7 @@ import { FIREBASE_CONFIG } from "./firebase-config.js";
     else if (state.currentView === "stats") renderStats();
     else if (state.currentView === "budget") renderBudget();
     else if (state.currentView === "recurring") renderRecurring();
+    else if (state.currentView === "forecast") renderForecast();
   }
 
   /* ============================= CATEGORY PICKER (shared) ============================= */
@@ -1825,21 +1826,91 @@ import { FIREBASE_CONFIG } from "./firebase-config.js";
   // I documenti precedenti ad `anchorDay` usano `dayOfMonth` (formato
   // legacy) o, in mancanza, il giorno della prossima scadenza.
   function recurringAnchorDay(r) {
-    return parseInt(r.anchorDay, 10) || parseInt(r.dayOfMonth, 10) || parseInt(getNextDueDate(r).slice(8, 10), 10);
+    return parseInt(r.anchorDay, 10) || parseInt(r.dayOfMonth, 10) || parseInt(baseNextDue(r).slice(8, 10), 10);
   }
   // Ricorrenti create prima dell'introduzione delle frequenze flessibili
   // avevano solo `dayOfMonth` + `lastAppliedMonth`: qui si deriva la prossima
   // scadenza per quei documenti finché non vengono migrati al primo utilizzo.
-  function getNextDueDate(r) {
+  function baseNextDue(r) {
     if (r.nextDueDate) return r.nextDueDate;
     var day = parseInt(r.dayOfMonth, 10) || 1;
     var base = r.lastAppliedMonth ? addMonths(r.lastAppliedMonth, 1) : monthKeyFromDate(new Date());
     var y = parseInt(base.slice(0, 4), 10), m = parseInt(base.slice(5, 7), 10);
     return base + "-" + pad2(Math.min(day, daysInMonth(y, m)));
   }
+
+  /* --- Evoluzione di una ricorrente nel tempo ---
+     Oltre a importo e frequenza, un documento può avere:
+       endDate    ultima data (inclusa) in cui la ricorrente è dovuta
+       changes    [{ from, amount }]  importo valido da una data in poi
+       overrides  { "aaaa-mm-gg": importo }  importo di una sola scadenza
+       skips      ["aaaa-mm-gg"]  scadenze da non registrare
+     Le scadenze già registrate sono movimenti a sé: modificare una
+     ricorrente non le tocca. */
+  var ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
+  function recSkips(r) {
+    return Array.isArray(r.skips) ? r.skips.filter(function (d) { return ISO_DATE.test(d); }) : [];
+  }
+  function recChanges(r) {
+    return (Array.isArray(r.changes) ? r.changes : [])
+      .filter(function (c) { return c && ISO_DATE.test(c.from) && isFinite(Number(c.amount)); })
+      .map(function (c) { return { from: c.from, amount: Number(c.amount) }; })
+      .sort(function (a, b) { return a.from < b.from ? -1 : a.from > b.from ? 1 : 0; });
+  }
+  function recOverrides(r) {
+    return r.overrides && typeof r.overrides === "object" ? r.overrides : {};
+  }
+  function recEndDate(r) { return typeof r.endDate === "string" && ISO_DATE.test(r.endDate) ? r.endDate : ""; }
+  // Importo dovuto alla data indicata: l'eccezione di quella scadenza, se c'è,
+  // altrimenti l'ultimo cambio d'importo entrato in vigore, altrimenti quello base.
+  function amountAt(r, date, ignoreOverride) {
+    var ov = recOverrides(r);
+    if (!ignoreOverride && Object.prototype.hasOwnProperty.call(ov, date) && isFinite(Number(ov[date]))) return Number(ov[date]);
+    var amount = Number(r.amount) || 0;
+    recChanges(r).forEach(function (c) { if (c.from <= date) amount = c.amount; });
+    return amount;
+  }
+  // Prossima scadenza da registrare, saltando quelle escluse.
+  function getNextDueDate(r) {
+    var d = baseNextDue(r), skips = recSkips(r);
+    if (!skips.length) return d;
+    var unit = r.frequencyUnit || "month", interval = parseInt(r.interval, 10) || 1, anchor = recurringAnchorDay(r);
+    for (var i = 0; i < 400 && skips.indexOf(d) !== -1; i++) d = advanceDate(d, unit, interval, anchor);
+    return d;
+  }
+  function isFinishedRecurring(r) {
+    var end = recEndDate(r);
+    return !!end && getNextDueDate(r) > end;
+  }
+  function currentRecurringAmount(r) { return amountAt(r, getNextDueDate(r)); }
+  // Scadenze da baseNextDue fino a `toISO` (e alla data di fine), comprese
+  // quelle saltate, che restano visibili per poterle ripristinare.
+  function recurringOccurrences(r, toISO) {
+    var unit = r.frequencyUnit || "month", interval = parseInt(r.interval, 10) || 1, anchor = recurringAnchorDay(r);
+    var end = recEndDate(r), skips = recSkips(r), ov = recOverrides(r);
+    var d = baseNextDue(r), out = [];
+    for (var i = 0; i < 600 && d <= toISO && (!end || d <= end); i++) {
+      out.push({
+        date: d, amount: amountAt(r, d), skipped: skips.indexOf(d) !== -1,
+        overridden: Object.prototype.hasOwnProperty.call(ov, d)
+      });
+      d = advanceDate(d, unit, interval, anchor);
+    }
+    return out;
+  }
+  // La data dell'`n`-esima scadenza a partire da `startISO` (inclusa).
+  function dateOfNthOccurrence(startISO, unit, interval, anchor, n) {
+    var d = startISO;
+    for (var i = 1; i < n; i++) d = advanceDate(d, unit, interval, anchor);
+    return d;
+  }
+  function previousDayISO(iso) {
+    var p = iso.split("-").map(function (n) { return parseInt(n, 10); });
+    return isoFromDate(new Date(p[0], p[1] - 1, p[2] - 1));
+  }
   function getPendingRecurring() {
     var today = todayISO();
-    return state.recurring.filter(function (r) { return r.active && getNextDueDate(r) <= today; });
+    return state.recurring.filter(function (r) { return r.active && !isFinishedRecurring(r) && getNextDueDate(r) <= today; });
   }
   function recurringKind(r){ return r.kind === "income" ? "income" : "expense"; }
 
@@ -1847,7 +1918,7 @@ import { FIREBASE_CONFIG } from "./firebase-config.js";
   // attive, quelle già scadute (da aggiungere) in testa e in evidenza.
   function upcomingRecurringHtml() {
     var today = todayISO();
-    var upcoming = state.recurring.filter(function (r) { return r.active; })
+    var upcoming = state.recurring.filter(function (r) { return r.active && !isFinishedRecurring(r); })
       .sort(function (a, b) { return getNextDueDate(a) < getNextDueDate(b) ? -1 : 1; })
       .slice(0, 6);
     var html = '<div class="home-block home-due"><div class="section-title" style="display:flex;justify-content:space-between;align-items:center">' +
@@ -1863,7 +1934,7 @@ import { FIREBASE_CONFIG } from "./firebase-config.js";
       return '<div class="due-row"><span class="cat-dot" style="background:' + safeColor(cat.color) + '"></span>' +
         '<span class="tx-main"><span class="tx-title">' + escapeHtml(r.name) + '</span>' +
         '<span class="tx-sub' + (overdue ? " overdue" : "") + '">' + (overdue ? "Da aggiungere · " : "") + formatShortDate(due) + ' · ' + frequencyLabel(r) + '</span></span>' +
-        '<span class="tx-amount num' + (isIncome ? " income" : "") + '">' + (isIncome ? "+" : "") + formatMoney(r.amount) + '</span></div>';
+        '<span class="tx-amount num' + (isIncome ? " income" : "") + '">' + (isIncome ? "+" : "") + formatMoney(amountAt(r, due)) + '</span></div>';
     }).join("") + '</div></div>';
   }
 
@@ -1877,7 +1948,7 @@ import { FIREBASE_CONFIG } from "./firebase-config.js";
         return '<div class="recurring-row" data-id="' + escapeHtml(r.id) + '">' +
           '<span class="cat-dot" style="background:' + safeColor(cat.color) + '"></span>' +
           '<button type="button" class="recurring-main"><span class="recurring-title">' + escapeHtml(r.name) + '</span>' +
-          '<span class="recurring-sub">' + (isIncome ? "+" : "") + formatMoney(r.amount) + ' · ' + frequencyLabel(r) + ' · ' + escapeHtml(cat.name) + '</span></button>' +
+          '<span class="recurring-sub">' + (isIncome ? "+" : "") + formatMoney(currentRecurringAmount(r)) + ' · ' + frequencyLabel(r) + ' · ' + escapeHtml(cat.name) + recurringEndNote(r) + '</span></button>' +
           '<button type="button" class="switch' + (r.active ? " on" : "") + '" role="switch" aria-checked="' + !!r.active + '" data-toggle="' + escapeHtml(r.id) + '" aria-label="' + escapeHtml(r.name) + ' attiva"></button>' +
           '</div>';
       }).join("") + '</div>';
@@ -1903,7 +1974,7 @@ import { FIREBASE_CONFIG } from "./firebase-config.js";
           var cat = catByslug(r.category);
           var isIncome = recurringKind(r) === "income";
           return '<div class="pending-item" data-id="' + escapeHtml(r.id) + '"><span class="cat-dot" style="background:' + safeColor(cat.color) + '"></span>' +
-            '<div class="tx-main"><div class="tx-title">' + escapeHtml(r.name) + '</div><div class="tx-sub">' + escapeHtml(cat.name) + ' · ' + formatShortDate(getNextDueDate(r)) + ' · ' + (isIncome ? "+" : "") + formatMoney(r.amount) + '</div></div>' +
+            '<div class="tx-main"><div class="tx-title">' + escapeHtml(r.name) + '</div><div class="tx-sub">' + escapeHtml(cat.name) + ' · ' + formatShortDate(getNextDueDate(r)) + ' · ' + (isIncome ? "+" : "") + formatMoney(currentRecurringAmount(r)) + '</div></div>' +
             '<button type="button" class="btn-small" data-apply="' + escapeHtml(r.id) + '" aria-label="Aggiungi ' + escapeHtml(r.name) + '">Aggiungi</button></div>';
         }).join("") +
         (pending.length > 1 ? '<button class="btn-ghost" id="applyAllBtn" style="margin-top:12px">Aggiungi tutte (' + pending.length + ')</button>' : "") +
@@ -1917,8 +1988,12 @@ import { FIREBASE_CONFIG } from "./firebase-config.js";
     if (wide) html += '</div><div class="rec-col">';
     html += recurringSectionHtml("Entrate ricorrenti", incomeRecurring, "income", "addRecurringIncBtn", "recurringEmptyAddBtnIncome");
     if (wide) html += '</div></div>';
+    // Da telefono la previsione non ha una voce nella tabbar: si apre da qui.
+    if (!wide) html += '<button type="button" class="btn-ghost" id="goForecast" style="margin-top:18px">Previsione mensile →</button>';
 
     el.innerHTML = html;
+    var goForecast = document.getElementById("goForecast");
+    if (goForecast) goForecast.addEventListener("click", function () { setView("forecast"); });
 
     el.querySelectorAll("[data-apply]").forEach(function (btn) {
       btn.addEventListener("click", function () { btn.disabled = true; applyRecurring(btn.dataset.apply); });
@@ -1964,21 +2039,70 @@ import { FIREBASE_CONFIG } from "./firebase-config.js";
     var anchorDay = recurringAnchorDay(r);
     var kind = recurringKind(r);
     var data = {
-      amount: Number(r.amount) || 0,
+      amount: amountAt(r, dueDate),
       category: r.category,
       date: dueDate,
       note: r.name,
       recurringId: r.id,
       createdAt: new Date().toISOString()
     };
-    dbApplyRecurring(kind, data, r.id, {
+    var update = {
       kind: kind,
       frequencyUnit: unit,
       interval: interval,
       anchorDay: anchorDay,
       nextDueDate: advanceDate(dueDate, unit, interval, anchorDay)
-    }).then(function (ok) { if (!ok) delete appliedRecurring[r.id]; });
+    };
+    // Le eccezioni delle scadenze ormai passate non servono più.
+    if (recSkips(r).length) update.skips = recSkips(r).filter(function (d) { return d > dueDate; });
+    var ov = recOverrides(r), ovKeys = Object.keys(ov);
+    if (ovKeys.length) {
+      update.overrides = {};
+      ovKeys.forEach(function (k) { if (k > dueDate) update.overrides[k] = ov[k]; });
+    }
+    dbApplyRecurring(kind, data, r.id, update).then(function (ok) { if (!ok) delete appliedRecurring[r.id]; });
     showToast("Aggiunta: " + r.name);
+  }
+
+  // Campo "Termine" condiviso da creazione e modifica: mai, dopo N scadenze
+  // (contate dalla prossima) oppure in una data.
+  function endFieldHtml(endDate) {
+    return '<div class="field"><label for="recEnd">Termine</label><select id="recEnd" class="field-select">' +
+        '<option value="never"' + (endDate ? "" : " selected") + '>Non termina</option>' +
+        '<option value="count">Dopo un numero di scadenze</option>' +
+        '<option value="date"' + (endDate ? " selected" : "") + '>In una data</option></select></div>' +
+      '<div class="field" id="recEndCountWrap" hidden><label for="recEndCount">Numero di scadenze (compresa la prossima)</label>' +
+        '<input type="number" inputmode="numeric" id="recEndCount" min="1" max="600" placeholder="Es. 3"></div>' +
+      '<div class="field" id="recEndDateWrap" hidden><label for="recEndDate">Ultima scadenza entro il</label>' +
+        '<input type="date" id="recEndDate" value="' + escapeHtml(endDate || "") + '"></div>';
+  }
+  function wireEndField() {
+    var select = document.getElementById("recEnd");
+    function sync() {
+      document.getElementById("recEndCountWrap").hidden = select.value !== "count";
+      document.getElementById("recEndDateWrap").hidden = select.value !== "date";
+    }
+    select.addEventListener("change", sync);
+    sync();
+  }
+  // → { value } con la data di fine ("" se non termina) oppure { error }.
+  function readEndField(startISO, unit, interval, anchor) {
+    var mode = document.getElementById("recEnd").value;
+    if (mode === "never") return { value: "" };
+    if (mode === "count") {
+      var n = parseInt(document.getElementById("recEndCount").value, 10);
+      if (!n || n < 1 || n > 600) return { error: "Inserisci il numero di scadenze (da 1 a 600)." };
+      return { value: dateOfNthOccurrence(startISO, unit, interval, anchor, n) };
+    }
+    var d = document.getElementById("recEndDate").value;
+    if (!d) return { error: "Scegli la data di fine." };
+    if (d < startISO) return { error: "La data di fine precede la prossima scadenza." };
+    return { value: d };
+  }
+  function recurringEndNote(r) {
+    var end = recEndDate(r);
+    if (!end) return "";
+    return isFinishedRecurring(r) ? " · terminata" : " · fino al " + formatShortDate(end);
   }
 
   function openAddRecurringSheet(kind) {
@@ -1999,11 +2123,13 @@ import { FIREBASE_CONFIG } from "./firebase-config.js";
         '</select></div>' +
       '</div></div>' +
       '<div class="field"><label for="recNextDate">Prossima scadenza</label><input type="date" id="recNextDate" value="' + todayISO() + '"></div>' +
+      endFieldHtml("") +
       '<button type="submit" class="btn-primary">Salva</button>' +
       '</form>';
     openSheet(html);
     var selectedCat = defaultCat;
     wireCategoryGrid("recCatGrid", function (slug) { selectedCat = slug; }, kind);
+    wireEndField();
 
     var intervalInput = document.getElementById("recInterval");
     var unitSelect = document.getElementById("recUnit");
@@ -2026,19 +2152,137 @@ import { FIREBASE_CONFIG } from "./firebase-config.js";
       if (!name) { showToast("Inserisci un nome."); return; }
       if (!amount || amount <= 0) { showToast("Inserisci un importo valido."); return; }
       if (!interval || interval < 1) interval = 1;
-      dbAddRecurring({
+      var anchor = parseInt(nextDate.slice(8, 10), 10);
+      var end = readEndField(nextDate, unit, interval, anchor);
+      if (end.error) { showToast(end.error); return; }
+      var data = {
         name: name,
         amount: Math.round(amount * 100) / 100,
         category: selectedCat,
         frequencyUnit: unit,
         interval: interval,
-        anchorDay: parseInt(nextDate.slice(8, 10), 10),
+        anchorDay: anchor,
         nextDueDate: nextDate,
         active: true,
         kind: kind
-      });
+      };
+      if (end.value) data.endDate = end.value;
+      dbAddRecurring(data);
       closeSheet();
       showToast(isIncome ? "Entrata ricorrente salvata" : "Spesa ricorrente salvata");
+    });
+  }
+
+  // Modifica di una ricorrente. Nome e categoria valgono per tutte le scadenze
+  // ancora da registrare; il nuovo importo vale dalla data scelta in poi
+  // (quelle precedenti e i movimenti già registrati restano come sono).
+  function openEditRecurringSheet(r) {
+    var kind = recurringKind(r);
+    var from = getNextDueDate(r);
+    var html = '<form id="recEditForm" novalidate>' +
+      '<h3>Modifica ricorrente</h3>' +
+      '<div class="field"><label for="recName">Nome</label><input type="text" id="recName" value="' + escapeHtml(r.name) + '" maxlength="80"></div>' +
+      '<div class="field amount-field"><label for="recAmount">Nuovo importo</label><input type="text" id="recAmount" inputmode="decimal" autocomplete="off" value="' + formatAmountInput(amountAt(r, from, true)) + '"></div>' +
+      '<div class="field"><label for="recFrom">Valido dal</label><input type="date" id="recFrom" value="' + from + '">' +
+        '<p class="field-hint">Il nuovo importo vale da questa data in poi. Le scadenze già registrate non cambiano.</p></div>' +
+      '<div class="field"><span class="field-label">Categoria</span>' + categoryGridHtml(r.category, "recEditCatGrid", kind) + '</div>' +
+      endFieldHtml(recEndDate(r)) +
+      '<button type="submit" class="btn-primary">Salva modifiche</button>' +
+      '</form>';
+    openSheet(html);
+    var selectedCat = r.category;
+    wireCategoryGrid("recEditCatGrid", function (slug) { selectedCat = slug; }, kind);
+    wireEndField();
+    document.getElementById("recEditForm").addEventListener("submit", function (e) {
+      e.preventDefault();
+      var name = document.getElementById("recName").value.trim();
+      var amount = parseAmount(document.getElementById("recAmount").value);
+      var validFrom = document.getElementById("recFrom").value || from;
+      if (!name) { showToast("Inserisci un nome."); return; }
+      if (!amount || amount <= 0) { showToast("Inserisci un importo valido."); return; }
+      amount = Math.round(amount * 100) / 100;
+      var unit = r.frequencyUnit || "month", interval = parseInt(r.interval, 10) || 1, anchor = recurringAnchorDay(r);
+      var end = readEndField(baseNextDue(r), unit, interval, anchor);
+      if (end.error) { showToast(end.error); return; }
+      var updates = { name: name, category: selectedCat, endDate: end.value || null };
+      if (Math.abs(amount - amountAt(r, validFrom, true)) > 0.004) {
+        updates.changes = recChanges(r).filter(function (c) { return c.from < validFrom; }).concat([{ from: validFrom, amount: amount }]);
+        updates.overrides = overridesBefore(r, validFrom);
+      }
+      dbUpdateRecurring(r.id, updates);
+      closeSheet();
+      showToast("Ricorrente aggiornata");
+    });
+  }
+  // Eccezioni delle singole scadenze precedenti a `date` (quelle da `date` in
+  // poi cadono quando si ridefinisce l'importo "da qui in poi").
+  function overridesBefore(r, date) {
+    var ov = recOverrides(r), keep = {};
+    Object.keys(ov).forEach(function (k) { if (k < date) keep[k] = ov[k]; });
+    return keep;
+  }
+
+  // Una singola scadenza di una ricorrente: importo solo per quella o da lì
+  // in poi, saltarla, oppure chiudere la ricorrente prima di essa.
+  function openOccurrenceSheet(r, date) {
+    var cat = catByslug(r.category);
+    var skipped = recSkips(r).indexOf(date) !== -1;
+    var html = '<h3 style="text-align:center">' + escapeHtml(r.name) + '</h3>' +
+      '<div class="detail-cat"><span class="cat-dot" style="display:inline-block;background:' + safeColor(cat.color) + ';margin-right:6px;vertical-align:middle"></span>' +
+        escapeHtml(formatDayHeading(date)) + (skipped ? " · saltata" : "") + '</div>' +
+      '<div class="field amount-field"><label for="occAmount">Importo di questa scadenza</label>' +
+        '<input type="text" id="occAmount" inputmode="decimal" autocomplete="off" value="' + formatAmountInput(amountAt(r, date)) + '"></div>' +
+      '<div style="display:flex; flex-direction:column; gap:10px">' +
+      '<button type="button" class="btn-primary" id="occFrom" style="margin-top:0">Da questa scadenza in poi</button>' +
+      '<button type="button" class="btn-ghost" id="occOnly">Solo per questa scadenza</button>' +
+      '<button type="button" class="btn-ghost" id="occSkip">' + (skipped ? "Ripristina questa scadenza" : "Salta questa scadenza") + '</button>' +
+      '<button type="button" class="btn-danger" id="occEnd">Termina la ricorrente prima di questa</button>' +
+      '<button type="button" class="btn-ghost" id="occClose">Chiudi</button></div>';
+    openSheet(html);
+    function readAmount() {
+      var v = parseAmount(document.getElementById("occAmount").value);
+      if (!v || v <= 0) { showToast("Inserisci un importo valido."); return null; }
+      return Math.round(v * 100) / 100;
+    }
+    var unskipped = recSkips(r).filter(function (d) { return d !== date; });
+    function done(msg) { closeSheet(); showToast(msg); }
+    document.getElementById("occClose").addEventListener("click", closeSheet);
+    document.getElementById("occOnly").addEventListener("click", function () {
+      var v = readAmount(); if (v === null) return;
+      var ov = Object.assign({}, recOverrides(r));
+      if (Math.abs(v - amountAt(r, date, true)) < 0.005) delete ov[date]; else ov[date] = v;
+      dbUpdateRecurring(r.id, { overrides: ov, skips: unskipped });
+      done("Scadenza aggiornata");
+    });
+    document.getElementById("occFrom").addEventListener("click", function () {
+      var v = readAmount(); if (v === null) return;
+      dbUpdateRecurring(r.id, {
+        changes: recChanges(r).filter(function (c) { return c.from < date; }).concat([{ from: date, amount: v }]),
+        overrides: overridesBefore(r, date),
+        skips: unskipped
+      });
+      done("Importo aggiornato da " + formatShortDate(date));
+    });
+    document.getElementById("occSkip").addEventListener("click", function () {
+      dbUpdateRecurring(r.id, { skips: skipped ? unskipped : recSkips(r).concat([date]) });
+      done(skipped ? "Scadenza ripristinata" : "Scadenza saltata");
+    });
+    wireConfirmButton(document.getElementById("occEnd"), function () {
+      dbUpdateRecurring(r.id, { endDate: previousDayISO(date) });
+      done("Ricorrente terminata");
+    });
+  }
+  // Più scadenze nello stesso mese (frequenza settimanale): se ne sceglie una.
+  function openOccurrenceList(r, occs) {
+    var html = '<h3 style="text-align:center">' + escapeHtml(r.name) + '</h3><div style="display:flex; flex-direction:column; gap:8px; margin-top:12px">' +
+      occs.map(function (o, i) {
+        return '<button type="button" class="btn-ghost occ-pick" data-i="' + i + '" style="display:flex; justify-content:space-between"><span>' +
+          escapeHtml(formatDayHeading(o.date)) + (o.skipped ? " · saltata" : "") + '</span><span class="num">' + formatMoney(o.amount) + '</span></button>';
+      }).join("") + '<button type="button" class="btn-ghost" id="occListClose">Chiudi</button></div>';
+    openSheet(html);
+    document.getElementById("occListClose").addEventListener("click", closeSheet);
+    sheetContent.querySelectorAll(".occ-pick").forEach(function (b) {
+      b.addEventListener("click", function () { openOccurrenceSheet(r, occs[parseInt(b.dataset.i, 10)].date); });
     });
   }
 
@@ -2046,22 +2290,263 @@ import { FIREBASE_CONFIG } from "./firebase-config.js";
     var kind = recurringKind(r);
     var isIncome = kind === "income";
     var cat = catByslug(r.category);
+    var today = todayISO();
+    var upcomingChanges = recChanges(r).filter(function (c) { return c.from > today; });
     var html = '<h3 style="text-align:center">' + escapeHtml(r.name) + '</h3>' +
-      '<div class="detail-amount' + (isIncome ? " income" : "") + '">' + (isIncome ? "+" : "") + formatMoney(r.amount) + '</div>' +
+      '<div class="detail-amount' + (isIncome ? " income" : "") + '">' + (isIncome ? "+" : "") + formatMoney(currentRecurringAmount(r)) + '</div>' +
       '<div class="detail-cat"><span class="cat-dot" style="display:inline-block;background:' + safeColor(cat.color) + ';margin-right:6px;vertical-align:middle"></span>' + escapeHtml(cat.name) + '</div>' +
       '<div class="detail-row"><span>Tipo</span><span>' + (isIncome ? "Entrata" : "Spesa") + '</span></div>' +
       '<div class="detail-row"><span>Frequenza</span><span>' + frequencyLabel(r) + '</span></div>' +
-      '<div class="detail-row"><span>Stato</span><span>' + (r.active ? "Attiva" : "In pausa") + '</span></div>' +
-      '<div class="detail-row"><span>Prossima scadenza</span><span>' + formatShortDate(getNextDueDate(r)) + '</span></div>' +
+      '<div class="detail-row"><span>Stato</span><span>' + (isFinishedRecurring(r) ? "Terminata" : r.active ? "Attiva" : "In pausa") + '</span></div>' +
+      (isFinishedRecurring(r) ? '' : '<div class="detail-row"><span>Prossima scadenza</span><span>' + formatShortDate(getNextDueDate(r)) + '</span></div>') +
+      (recEndDate(r) ? '<div class="detail-row"><span>Ultima scadenza entro il</span><span>' + formatShortDate(recEndDate(r)) + '</span></div>' : '') +
+      upcomingChanges.map(function (c) {
+        return '<div class="detail-row"><span>Dal ' + formatShortDate(c.from) + '</span><span>' + formatMoney(c.amount) + '</span></div>';
+      }).join("") +
       '<div style="margin-top:18px; display:flex; flex-direction:column; gap:10px">' +
+      '<button class="btn-primary" id="editRecBtn" style="margin-top:0">Modifica</button>' +
+      '<button class="btn-ghost" id="forecastRecBtn">Vedi nella previsione</button>' +
       '<button class="btn-danger" id="deleteRecBtn">Elimina ricorrente</button>' +
       '<button class="btn-ghost" id="closeRecDetailBtn">Chiudi</button></div>';
     openSheet(html);
     document.getElementById("closeRecDetailBtn").addEventListener("click", closeSheet);
+    document.getElementById("editRecBtn").addEventListener("click", function () { openEditRecurringSheet(r); });
+    document.getElementById("forecastRecBtn").addEventListener("click", function () { closeSheet(); setView("forecast"); });
     wireConfirmButton(document.getElementById("deleteRecBtn"), function () {
       dbDeleteRecurring(r.id);
       closeSheet();
       showToast("Ricorrente eliminata");
+    });
+  }
+
+  /* ============================= FORECAST VIEW ============================= */
+  // Previsione mese per mese: le scadenze delle ricorrenti attive proiettate
+  // in avanti (con fine, cambi d'importo ed eccezioni) più i movimenti già
+  // registrati, anche con data futura. Le spese variabili non si prevedono.
+  var FC_HORIZONS = [6, 12, 18, 24];
+  function readFcStart() {
+    try { var v = parseFloat(localStorage.getItem("savvy.fcStart")); return isFinite(v) ? v : 0; } catch (e) { return 0; }
+  }
+  var fcState = { months: 12, start: readFcStart() };
+  var fcLast = null;
+
+  // Come parseAmount, ma accetta il segno meno (il saldo può essere negativo).
+  function parseSignedAmount(str) {
+    var t = String(str || "").trim();
+    if (t === "") return 0;
+    var neg = /^[-−]/.test(t);
+    var v = parseAmount(t.replace(/^[-−]\s*/, ""));
+    return isNaN(v) ? NaN : (neg ? -v : v);
+  }
+  function fcMonthLabel(ym) {
+    var d = new Date(parseInt(ym.slice(0, 4), 10), parseInt(ym.slice(5, 7), 10) - 1, 1);
+    return d.toLocaleDateString("it-IT", { month: "short" }).replace(".", "") + " " + ym.slice(2, 4);
+  }
+  function fcStartMonth() {
+    var now = monthKeyFromDate(new Date());
+    return state.currentMonth > now ? state.currentMonth : now;
+  }
+
+  function buildForecast() {
+    var n = fcState.months, start = fcStartMonth();
+    var months = [];
+    for (var i = 0; i < n; i++) months.push(addMonths(start, i));
+    var firstDay = start + "-01";
+    var last = months[n - 1];
+    var lastDate = last + "-" + pad2(daysInMonth(parseInt(last.slice(0, 4), 10), parseInt(last.slice(5, 7), 10)));
+    var rows = { income: [], expense: [] }, byId = {};
+    state.recurring.forEach(function (r) {
+      if (!r.active) return;
+      var cells = months.map(function () { return { total: 0, occs: [] }; });
+      recurringOccurrences(r, lastDate).forEach(function (o) {
+        // Una scadenza già passata ma non ancora registrata pesa sul primo mese.
+        var idx = o.date < firstDay ? 0 : months.indexOf(o.date.slice(0, 7));
+        if (idx < 0) return;
+        cells[idx].occs.push(o);
+        if (!o.skipped) cells[idx].total += o.amount;
+      });
+      if (!cells.some(function (c) { return c.occs.length; })) return;
+      var row = { r: r, cells: cells };
+      rows[recurringKind(r)].push(row);
+      byId[r.id] = row;
+    });
+    ["income", "expense"].forEach(function (k) {
+      rows[k].sort(function (a, b) { return a.r.name.localeCompare(b.r.name, "it"); });
+    });
+    var actualIncome = months.map(function (m) { return totalOf(incomesForMonth(m)); });
+    var actualExpense = months.map(function (m) { return totalOf(expensesForMonth(m)); });
+    var income = [], expense = [], net = [], running = [], balance = fcState.start;
+    months.forEach(function (m, i) {
+      var inc = actualIncome[i], exp = actualExpense[i];
+      rows.income.forEach(function (row) { inc += row.cells[i].total; });
+      rows.expense.forEach(function (row) { exp += row.cells[i].total; });
+      income.push(inc); expense.push(exp); net.push(inc - exp);
+      balance += inc - exp;
+      running.push(balance);
+    });
+    return { months: months, rows: rows, byId: byId, actualIncome: actualIncome, actualExpense: actualExpense,
+      income: income, expense: expense, net: net, running: running };
+  }
+
+  function fcToolbarHtml() {
+    return '<div class="fc-toolbar">' +
+      '<label class="fc-field">Orizzonte <select class="tx-select" id="fcMonths">' +
+        FC_HORIZONS.map(function (n) { return '<option value="' + n + '"' + (n === fcState.months ? " selected" : "") + '>' + n + ' mesi</option>'; }).join("") +
+      '</select></label>' +
+      '<label class="fc-field">Saldo di partenza <span class="fc-eur">€</span>' +
+        '<input type="text" class="fc-start" id="fcStart" inputmode="decimal" autocomplete="off" value="' + (fcState.start ? formatAmountInput(fcState.start) : "") + '" placeholder="0"></label>' +
+      '<span class="fc-hint">Si basa sulle ricorrenti attive e sui movimenti già registrati. Tocca una scadenza per modificarla.</span>' +
+      '</div>';
+  }
+
+  function fcCellHtml(row, i) {
+    var c = row.cells[i];
+    if (!c.occs.length) {
+      var prevHad = i > 0 && row.cells[i - 1].total > 0;
+      return '<td class="fc-num fc-empty' + (prevHad ? " changed" : "") + '">—</td>';
+    }
+    var allSkipped = c.occs.every(function (o) { return o.skipped; });
+    var overridden = c.occs.some(function (o) { return o.overridden && !o.skipped; });
+    var prev = i > 0 ? row.cells[i - 1].total : null;
+    var changed = prev !== null && Math.abs(c.total - prev) > 0.004;
+    var shown = allSkipped
+      ? '<span class="fc-skipped">' + formatMoney(c.occs[0].amount) + '</span>'
+      : formatMoney(c.total);
+    return '<td class="fc-num' + (changed ? " changed" : "") + '"><button type="button" class="fc-cell" data-r="' + escapeHtml(row.r.id) + '" data-i="' + i + '"' +
+      ' aria-label="' + escapeHtml(row.r.name + ", " + fcMonthLabel(fcLast.months[i]) + ": " + (allSkipped ? "saltata" : formatMoney(c.total))) + '">' +
+      shown + (c.occs.length > 1 ? '<span class="fc-mult">×' + c.occs.length + '</span>' : '') + (overridden ? '<span class="fc-dot" title="Importo modificato per questa scadenza"></span>' : '') + '</button></td>';
+  }
+
+  function forecastMatrixHtml(fc) {
+    function sumRow(label, values, cls) {
+      return '<tr class="fc-sum ' + (cls || "") + '"><th class="fc-name" scope="row">' + label + '</th>' +
+        values.map(function (v) { return '<td class="fc-num num">' + v + '</td>'; }).join("") + '</tr>';
+    }
+    function itemRows(kind) {
+      return fc.rows[kind].map(function (row) {
+        var cat = catByslug(row.r.category);
+        return '<tr><th class="fc-name" scope="row"><span class="cat-dot" style="background:' + safeColor(cat.color) + '"></span>' + escapeHtml(row.r.name) + '</th>' +
+          fc.months.map(function (m, i) { return fcCellHtml(row, i); }).join("") + '</tr>';
+      }).join("");
+    }
+    function actualRow(label, list) {
+      return '<tr class="fc-actual"><th class="fc-name" scope="row">' + label + '</th>' +
+        list.map(function (v) { return '<td class="fc-num num">' + (v > 0 ? formatMoney(v) : "—") + '</td>'; }).join("") + '</tr>';
+    }
+    function section(label) { return '<tr class="fc-section"><th class="fc-name" colspan="' + (fc.months.length + 1) + '">' + label + '</th></tr>'; }
+    function signed(v) { return '<span class="' + signClass(v) + '">' + signedMoney(v) + '</span>'; }
+    return '<div class="card table-card"><div class="fc-scroll"><table class="fc-table"><thead><tr><th class="fc-name"></th>' +
+      fc.months.map(function (m) { return '<th class="fc-num">' + fcMonthLabel(m) + '</th>'; }).join("") + '</tr></thead><tbody>' +
+      section("Entrate") + itemRows("income") + actualRow("Già registrate", fc.actualIncome) +
+      sumRow("Totale entrate", fc.income.map(formatMoney)) +
+      section("Uscite") + itemRows("expense") + actualRow("Già registrate", fc.actualExpense) +
+      sumRow("Totale uscite", fc.expense.map(formatMoney)) +
+      sumRow("Saldo del mese", fc.net.map(signed), "fc-net") +
+      sumRow("Saldo progressivo", fc.running.map(signed), "fc-running") +
+      '</tbody></table></div></div>';
+  }
+
+  function forecastCardsHtml(fc) {
+    return fc.months.map(function (m, i) {
+      function lines(kind) {
+        return fc.rows[kind].filter(function (row) { return row.cells[i].occs.length; }).map(function (row) {
+          var c = row.cells[i], allSkipped = c.occs.every(function (o) { return o.skipped; });
+          return '<button type="button" class="fc-line" data-r="' + escapeHtml(row.r.id) + '" data-i="' + i + '">' +
+            '<span class="fc-line-name">' + escapeHtml(row.r.name) + (allSkipped ? " (saltata)" : "") + '</span>' +
+            '<span class="num' + (allSkipped ? " fc-skipped" : "") + '">' + (kind === "income" ? "+" : "−") + formatMoney(allSkipped ? c.occs[0].amount : c.total) + '</span></button>';
+        }).join("");
+      }
+      var extra = (fc.actualIncome[i] > 0 ? '<div class="fc-line static"><span class="fc-line-name">Entrate già registrate</span><span class="num">+' + formatMoney(fc.actualIncome[i]) + '</span></div>' : "") +
+        (fc.actualExpense[i] > 0 ? '<div class="fc-line static"><span class="fc-line-name">Uscite già registrate</span><span class="num">−' + formatMoney(fc.actualExpense[i]) + '</span></div>' : "");
+      return '<details class="card fc-card"' + (i === 0 ? " open" : "") + '><summary><span class="fc-card-month">' + escapeHtml(capitalize(formatMonthLabel(m))) + '</span>' +
+        '<span class="fc-card-net num ' + signClass(fc.net[i]) + '">' + signedMoney(fc.net[i]) + '</span></summary>' +
+        '<div class="fc-card-body"><div class="fc-line static total"><span class="fc-line-name">Entrate</span><span class="num">' + formatMoney(fc.income[i]) + '</span></div>' + lines("income") +
+        '<div class="fc-line static total"><span class="fc-line-name">Uscite</span><span class="num">' + formatMoney(fc.expense[i]) + '</span></div>' + lines("expense") + extra +
+        '<div class="fc-line static total"><span class="fc-line-name">Saldo progressivo</span><span class="num ' + signClass(fc.running[i]) + '">' + signedMoney(fc.running[i]) + '</span></div></div></details>';
+    }).join("");
+  }
+
+  // Saldo progressivo mese per mese; i punti sotto zero sono in evidenza.
+  function renderForecastChart(box, fc) {
+    var n = fc.months.length;
+    var W = Math.max(300, Math.floor(box.clientWidth)), H = 240;
+    var padL = 56, padR = 14, padT = 14, padB = 28;
+    var innerW = W - padL - padR, innerH = H - padT - padB;
+    var lo = Math.min.apply(null, fc.running.concat([0])), hi = Math.max.apply(null, fc.running.concat([0]));
+    var step = niceScale(Math.max(hi - lo, 1), 4).step;
+    var top = Math.ceil(hi / step - 1e-9) * step, bottom = Math.floor(lo / step + 1e-9) * step;
+    if (top === bottom) top = bottom + step;
+    function xAt(i) { return n === 1 ? padL + innerW / 2 : padL + i / (n - 1) * innerW; }
+    function yAt(v) { return padT + (top - v) / (top - bottom) * innerH; }
+    var out = "";
+    for (var v = bottom; v <= top + 1e-9; v += step) {
+      var gy = yAt(v).toFixed(1);
+      out += '<line x1="' + padL + '" x2="' + (W - padR) + '" y1="' + gy + '" y2="' + gy + '" stroke="' + (Math.abs(v) < 1e-9 ? "var(--baseline)" : "var(--gridline)") + '"/>' +
+        '<text x="' + (padL - 8) + '" y="' + (Number(gy) + 3.5) + '" text-anchor="end" class="chart-axis">' + (v < 0 ? "−" : "") + compactMoney(Math.abs(v)) + '</text>';
+    }
+    var every = n > 16 ? 3 : n > 9 ? 2 : 1;
+    fc.months.forEach(function (m, i) {
+      if (i % every === 0) out += '<text x="' + xAt(i).toFixed(1) + '" y="' + (H - 8) + '" text-anchor="middle" class="chart-axis">' + fcMonthLabel(m) + '</text>';
+    });
+    var path = fc.running.map(function (v, i) { return (i ? "L" : "M") + xAt(i).toFixed(1) + "," + yAt(v).toFixed(1); }).join(" ");
+    out += '<path d="' + path + '" fill="none" stroke="var(--accent)" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>';
+    out += '<line class="chart-guide" y1="' + padT + '" y2="' + (padT + innerH) + '" stroke="var(--baseline)" visibility="hidden"/>';
+    var slot = innerW / Math.max(n - 1, 1);
+    fc.months.forEach(function (m, i) {
+      var neg = fc.running[i] < 0;
+      out += '<circle cx="' + xAt(i).toFixed(1) + '" cy="' + yAt(fc.running[i]).toFixed(1) + '" r="4" fill="' + (neg ? "var(--critical)" : "var(--accent)") + '" stroke="var(--surface)" stroke-width="2"/>';
+      var tip = capitalize(formatMonthLabel(m)) + "|Entrate: " + formatMoney(fc.income[i]) + "|Uscite: " + formatMoney(fc.expense[i]) +
+        "|Saldo del mese: " + signedMoney(fc.net[i]) + "|Progressivo: " + signedMoney(fc.running[i]);
+      out += '<rect x="' + Math.max(padL, xAt(i) - slot / 2).toFixed(1) + '" y="' + padT + '" width="' + slot.toFixed(1) + '" height="' + innerH + '" fill="transparent" data-gx="' + xAt(i).toFixed(1) + '" data-tip="' + escapeHtml(tip) + '"/>';
+    });
+    var firstNeg = fc.months.filter(function (m, i) { return fc.running[i] < 0; })[0];
+    box.innerHTML = '<svg width="' + W + '" height="' + H + '" viewBox="0 0 ' + W + " " + H + '" role="img" aria-label="' +
+      escapeHtml("Saldo progressivo previsto: " + fc.months.map(function (m, i) { return fcMonthLabel(m) + " " + signedMoney(fc.running[i]); }).join(", ") +
+        (firstNeg ? ". Va sotto zero da " + fcMonthLabel(firstNeg) : "")) + '">' + out + '</svg>';
+    wireChartTips(box);
+  }
+
+  function renderForecast() {
+    var el = document.getElementById("view-forecast");
+    // Mentre si scrive il saldo di partenza non si ridisegna (si perderebbe il testo).
+    var active = document.activeElement;
+    if (active && active.id === "fcStart" && el.contains(active)) return;
+    var wide = isWide();
+    fcLast = buildForecast();
+    var html = (wide ? "" : '<button type="button" class="link-btn fc-back" id="fcBack">← Ricorrenti</button>') + fcToolbarHtml();
+    if (!state.recurring.some(function (r) { return r.active; })) {
+      html += emptyStateHtml("Nessuna ricorrente attiva: la previsione si costruisce da lì.", "Vai alle ricorrenti", "fcGoRecurring");
+    } else if (wide) {
+      html += '<section class="card panel fc-chart-panel"><div class="panel-head"><h4>Saldo progressivo</h4>' +
+        '<div class="trend-legend"><span class="trend-legend-item"><span class="line-key"></span>Saldo</span><span class="trend-legend-item"><span class="dot expense"></span>Sotto zero</span></div></div>' +
+        '<div class="chart-box" id="fcChart"></div></section>' + forecastMatrixHtml(fcLast);
+    } else {
+      html += forecastCardsHtml(fcLast);
+    }
+    el.innerHTML = html;
+
+    var chart = document.getElementById("fcChart");
+    if (chart) renderForecastChart(chart, fcLast);
+    document.getElementById("fcMonths").addEventListener("change", function (e) { fcState.months = parseInt(e.target.value, 10); renderForecast(); });
+    document.getElementById("fcStart").addEventListener("change", function (e) {
+      var v = parseSignedAmount(e.target.value);
+      if (isNaN(v)) { showToast("Inserisci un importo valido."); e.target.value = fcState.start ? formatAmountInput(fcState.start) : ""; return; }
+      fcState.start = Math.round(v * 100) / 100;
+      try { localStorage.setItem("savvy.fcStart", String(fcState.start)); } catch (err) { /* non essenziale */ }
+      renderForecast();
+    });
+    var back = document.getElementById("fcBack");
+    if (back) back.addEventListener("click", function () { setView("recurring"); });
+    var goRec = document.getElementById("fcGoRecurring");
+    if (goRec) goRec.addEventListener("click", function () { setView("recurring"); });
+    el.querySelectorAll(".fc-cell, .fc-line[data-r]").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        var row = fcLast.byId[btn.dataset.r];
+        if (!row) return;
+        var occs = row.cells[parseInt(btn.dataset.i, 10)].occs;
+        if (occs.length === 1) openOccurrenceSheet(row.r, occs[0].date);
+        else if (occs.length > 1) openOccurrenceList(row.r, occs);
+      });
     });
   }
 

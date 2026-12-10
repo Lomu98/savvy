@@ -37,6 +37,12 @@ Da 768px in su, in più:
 - **Statistiche** mostra confronti col mese precedente, entrate/uscite degli ultimi 12 mesi, spesa cumulata nel mese (con budget e mese precedente), ciambella per categoria e dettaglio per categoria con lo stato del budget. I grafici hanno tooltip al passaggio del mouse.
 - **Importa / Esporta CSV** (dalla tabella Movimenti). L'export rispetta i filtri attivi ed è pensato per Excel in italiano (`;` come separatore, virgola decimale, UTF-8). L'import riconosce anche `,` e tab, date `gg/mm/aaaa`, importi con segno e file Windows-1252; mostra un'anteprima, salta i movimenti già presenti (stessa data, importo, categoria e nota) e crea le categorie nuove. Colonne: `Data`, `Tipo` (Spesa/Entrata), `Categoria`, `Importo`, `Nota`; senza `Tipo` le spese devono avere importo negativo.
 
+## Ricorrenti e previsione
+
+Ogni ricorrente può avere un **termine** (mai, dopo N scadenze, in una data) e può **cambiare nel tempo**: dal dettaglio, *Modifica* permette di impostare un nuovo importo valido da una data in poi (le scadenze già registrate non cambiano). Nei documenti Firestore questo si traduce nei campi opzionali `endDate`, `changes` (`[{ from, amount }]`), `overrides` (`{ "aaaa-mm-gg": importo }`) e `skips` (`["aaaa-mm-gg"]`); le ricorrenti esistenti continuano a funzionare senza modifiche.
+
+La vista **Previsione** (voce nella barra laterale; da telefono si apre da *Ricorrenti → Previsione mensile*) proietta le ricorrenti attive sui prossimi 6–24 mesi e le somma ai movimenti già registrati, anche con data futura. Da desktop è una matrice voci × mesi con grafico del saldo progressivo, da telefono una scheda per mese. Toccando una scadenza si può cambiarne l'importo solo per quella o da lì in poi, saltarla o terminare la ricorrente prima di essa. Il "saldo di partenza" è salvato solo su questo dispositivo. Le spese variabili (spesa, benzina…) non vengono previste.
+
 ## 1. Creare il progetto Firebase
 
 1. Vai su [console.firebase.google.com](https://console.firebase.google.com) e accedi con il tuo account Google.
