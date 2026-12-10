@@ -2499,20 +2499,17 @@ import { FIREBASE_CONFIG } from "./firebase-config.js";
     function section(label) { return '<tr class="fc-section"><th class="fc-name" colspan="' + cols + '">' + label + '</th></tr>'; }
     function subsection(label) { return '<tr class="fc-subsection"><th class="fc-name" colspan="' + cols + '">' + label + '</th></tr>'; }
     function signed(v) { return '<span class="' + signClass(v) + '">' + signedMoney(v) + '</span>'; }
-    function diff(a, b) { return a.map(function (v, i) { return v - b[i]; }); }
     return '<div class="card table-card"><div class="fc-scroll"><table class="fc-table"><thead><tr><th class="fc-name"></th>' +
       fc.months.map(function (m) { return '<th class="fc-num">' + fcMonthLabel(m) + '</th>'; }).join("") + '</tr></thead><tbody>' +
-      section("In programma") +
-      subsection("Entrate") + plannedBlock("income", fc.schedIncome) + sumRow("Totale entrate in programma", fc.planIncome.map(formatMoney)) +
-      subsection("Uscite") + plannedBlock("expense", fc.schedExpense) + sumRow("Totale uscite in programma", fc.planExpense.map(formatMoney)) +
-      sumRow("Saldo in programma", diff(fc.planIncome, fc.planExpense).map(signed), "fc-net") +
-      section("Effettuate") +
-      subsection("Entrate") + registeredBlock("income", fc.actualIncome) + sumRow("Totale entrate effettuate", fc.actualIncome.map(formatMoney)) +
-      subsection("Uscite") + registeredBlock("expense", fc.actualExpense) + sumRow("Totale uscite effettuate", fc.actualExpense.map(formatMoney)) +
-      sumRow("Saldo effettuato", diff(fc.actualIncome, fc.actualExpense).map(signed), "fc-net") +
-      section("Totale del mese") +
+      section("Entrate") +
+      subsection("In programma") + plannedBlock("income", fc.schedIncome) + sumRow("Totale in programma", fc.planIncome.map(formatMoney), "fc-subtotal") +
+      subsection("Effettuate") + registeredBlock("income", fc.actualIncome) + sumRow("Totale effettuate", fc.actualIncome.map(formatMoney), "fc-subtotal") +
       sumRow("Totale entrate", fc.income.map(formatMoney)) +
+      section("Uscite") +
+      subsection("In programma") + plannedBlock("expense", fc.schedExpense) + sumRow("Totale in programma", fc.planExpense.map(formatMoney), "fc-subtotal") +
+      subsection("Effettuate") + registeredBlock("expense", fc.actualExpense) + sumRow("Totale effettuate", fc.actualExpense.map(formatMoney), "fc-subtotal") +
       sumRow("Totale uscite", fc.expense.map(formatMoney)) +
+      section("Saldo") +
       sumRow("Saldo del mese", fc.net.map(signed), "fc-net") +
       sumRow("Saldo progressivo", fc.running.map(signed), "fc-running") +
       '</tbody></table></div></div>';
@@ -2536,19 +2533,20 @@ import { FIREBASE_CONFIG } from "./firebase-config.js";
             '<span class="num">' + (kind === "income" ? "+" : "−") + formatMoney(x.tx.amount) + '</span></button>';
         }).join("");
       }
-      var planIn = lines("income") + registeredLines("income", true), planOut = lines("expense") + registeredLines("expense", true);
-      var regIn = registeredLines("income", false), regOut = registeredLines("expense", false);
-      function sub(label, value) {
-        return '<div class="fc-line static fc-sub"><span class="fc-line-name">' + label + '</span><span class="num ' + signClass(value) + '">' + signedMoney(value) + '</span></div>';
+      function group(label, planLines, doneLines, planTotal, doneTotal, total) {
+        function part(name, linesHtml, value) {
+          return '<div class="fc-line static fc-part"><span class="fc-line-name">' + name + '</span><span class="num">' + (linesHtml ? formatMoney(value) : "") + '</span></div>' +
+            (linesHtml || '<div class="fc-line static fc-none"><span class="fc-line-name">Nessuno</span></div>');
+        }
+        return '<div class="fc-line static fc-sub"><span class="fc-line-name">' + label + '</span><span class="num">' + formatMoney(total) + '</span></div>' +
+          part("In programma", planLines, planTotal) + part("Effettuate", doneLines, doneTotal);
       }
-      var planNet = fc.planIncome[i] - fc.planExpense[i], doneNet = fc.actualIncome[i] - fc.actualExpense[i];
+      var inGroup = group("Entrate", lines("income") + registeredLines("income", true), registeredLines("income", false), fc.planIncome[i], fc.actualIncome[i], fc.income[i]);
+      var outGroup = group("Uscite", lines("expense") + registeredLines("expense", true), registeredLines("expense", false), fc.planExpense[i], fc.actualExpense[i], fc.expense[i]);
       return '<details class="card fc-card"' + (i === 0 ? " open" : "") + '><summary><span class="fc-card-month">' + escapeHtml(capitalize(formatMonthLabel(m))) + '</span>' +
         '<span class="fc-card-net num ' + signClass(fc.net[i]) + '">' + signedMoney(fc.net[i]) + '</span></summary>' +
-        '<div class="fc-card-body">' +
-        sub("In programma", planNet) + (planIn || planOut ? planIn + planOut : '<div class="fc-line static"><span class="fc-line-name">Nessuna scadenza</span></div>') +
-        sub("Effettuate", doneNet) + (regIn || regOut ? regIn + regOut : '<div class="fc-line static"><span class="fc-line-name">Nessun movimento</span></div>') +
-        '<div class="fc-line static total fc-totals"><span class="fc-line-name">Entrate</span><span class="num">' + formatMoney(fc.income[i]) + '</span></div>' +
-        '<div class="fc-line static total"><span class="fc-line-name">Uscite</span><span class="num">' + formatMoney(fc.expense[i]) + '</span></div>' +
+        '<div class="fc-card-body">' + inGroup + outGroup +
+        '<div class="fc-line static total fc-totals"><span class="fc-line-name">Saldo del mese</span><span class="num ' + signClass(fc.net[i]) + '">' + signedMoney(fc.net[i]) + '</span></div>' +
         '<div class="fc-line static total"><span class="fc-line-name">Saldo progressivo</span><span class="num ' + signClass(fc.running[i]) + '">' + signedMoney(fc.running[i]) + '</span></div></div></details>';
     }).join("");
   }
