@@ -2327,7 +2327,7 @@ import { FIREBASE_CONFIG } from "./firebase-config.js";
   function readFcStart() {
     try { var v = parseFloat(localStorage.getItem("savvy.fcStart")); return isFinite(v) ? v : 0; } catch (e) { return 0; }
   }
-  var fcState = { months: 12, start: readFcStart() };
+  var fcState = { months: 12, start: readFcStart(), showRegistered: true };
   var fcLast = null;
 
   // Come parseAmount, ma accetta il segno meno (il saldo può essere negativo).
@@ -2357,7 +2357,7 @@ import { FIREBASE_CONFIG } from "./firebase-config.js";
     var rows = { income: [], expense: [] }, byId = {};
     state.recurring.forEach(function (r) {
       if (!r.active) return;
-      var cells = months.map(function () { return { total: 0, occs: [] }; });
+      var cells = months.map(function () { return { total: 0, occs: [], done: [] }; });
       recurringOccurrences(r, lastDate).forEach(function (o) {
         // Una scadenza già passata ma non ancora registrata pesa sul primo mese.
         var idx = o.date < firstDay ? 0 : months.indexOf(o.date.slice(0, 7));
@@ -2365,12 +2365,26 @@ import { FIREBASE_CONFIG } from "./firebase-config.js";
         cells[idx].occs.push(o);
         if (!o.skipped) cells[idx].total += o.amount;
       });
-      if (!cells.some(function (c) { return c.occs.length; })) return;
       var row = { r: r, cells: cells };
       rows[recurringKind(r)].push(row);
       byId[r.id] = row;
     });
+    // Movimenti già registrati, uno per uno; quelli nati da una ricorrente
+    // vengono anche collegati alla sua riga (così il mese non appare "vuoto").
+    var registered = { income: [], expense: [] };
+    months.forEach(function (m, i) {
+      incomesForMonth(m).forEach(function (e) { registered.income.push({ tx: e, kind: "income", idx: i }); });
+      expensesForMonth(m).forEach(function (e) { registered.expense.push({ tx: e, kind: "expense", idx: i }); });
+    });
     ["income", "expense"].forEach(function (k) {
+      registered[k].sort(function (a, b) { return a.tx.date < b.tx.date ? -1 : a.tx.date > b.tx.date ? 1 : 0; });
+      registered[k].forEach(function (x) {
+        if (x.tx.recurringId && byId[x.tx.recurringId]) byId[x.tx.recurringId].cells[x.idx].done.push(x);
+      });
+    });
+    // Si tengono le ricorrenti con almeno una scadenza prevista o già registrata nel periodo.
+    ["income", "expense"].forEach(function (k) {
+      rows[k] = rows[k].filter(function (row) { return row.cells.some(function (c) { return c.occs.length || c.done.length; }); });
       rows[k].sort(function (a, b) { return a.r.name.localeCompare(b.r.name, "it"); });
     });
     var actualIncome = months.map(function (m) { return totalOf(incomesForMonth(m)); });
@@ -2384,7 +2398,7 @@ import { FIREBASE_CONFIG } from "./firebase-config.js";
       balance += inc - exp;
       running.push(balance);
     });
-    return { months: months, rows: rows, byId: byId, actualIncome: actualIncome, actualExpense: actualExpense,
+    return { months: months, rows: rows, byId: byId, registered: registered, actualIncome: actualIncome, actualExpense: actualExpense,
       income: income, expense: expense, net: net, running: running };
   }
 
@@ -2395,6 +2409,7 @@ import { FIREBASE_CONFIG } from "./firebase-config.js";
       '</select></label>' +
       '<label class="fc-field">Saldo di partenza <span class="fc-eur">€</span>' +
         '<input type="text" class="fc-start" id="fcStart" inputmode="decimal" autocomplete="off" value="' + (fcState.start ? formatAmountInput(fcState.start) : "") + '" placeholder="0"></label>' +
+      '<label class="fc-field fc-check-field"><input type="checkbox" id="fcShowReg"' + (fcState.showRegistered ? " checked" : "") + '> Elenca i movimenti registrati</label>' +
       '<span class="fc-hint">Si basa sulle ricorrenti attive e sui movimenti già registrati. Tocca una scadenza per modificarla.</span>' +
       '</div>';
   }
@@ -2402,6 +2417,13 @@ import { FIREBASE_CONFIG } from "./firebase-config.js";
   function fcCellHtml(row, i) {
     var c = row.cells[i];
     if (!c.occs.length) {
+      if (c.done.length) {
+        // Già registrata: l'importo è tra i movimenti registrati, qui resta la traccia.
+        var sum = c.done.reduce(function (t, x) { return t + (Number(x.tx.amount) || 0); }, 0);
+        return '<td class="fc-num fc-done"><button type="button" class="fc-cell" data-tx="' + escapeHtml(c.done[0].tx.id) + '" data-kind="' + c.done[0].kind + '"' +
+          ' title="Già registrata" aria-label="' + escapeHtml(row.r.name + ", " + fcMonthLabel(fcLast.months[i]) + ": già registrata, " + formatMoney(sum)) + '">' +
+          '<span class="fc-check" aria-hidden="true">✓</span>' + formatMoney(sum) + '</button></td>';
+      }
       var prevHad = i > 0 && row.cells[i - 1].total > 0;
       return '<td class="fc-num fc-empty' + (prevHad ? " changed" : "") + '">—</td>';
     }
@@ -2429,17 +2451,37 @@ import { FIREBASE_CONFIG } from "./firebase-config.js";
           fc.months.map(function (m, i) { return fcCellHtml(row, i); }).join("") + '</tr>';
       }).join("");
     }
+    // Un movimento registrato per riga, nel suo mese.
+    function registeredRows(kind) {
+      var items = fc.registered[kind];
+      if (!items.length) return '<tr class="fc-actual"><th class="fc-name" scope="row">Nessun movimento registrato</th>' + fc.months.map(function () { return '<td class="fc-num fc-empty"></td>'; }).join("") + '</tr>';
+      return items.map(function (x) {
+        var cat = catByslug(x.tx.category);
+        var cells = fc.months.map(function (m, i) {
+          return i === x.idx
+            ? '<td class="fc-num"><button type="button" class="fc-cell" data-tx="' + escapeHtml(x.tx.id) + '" data-kind="' + kind + '">' + formatMoney(x.tx.amount) + '</button></td>'
+            : '<td class="fc-num fc-empty"></td>';
+        }).join("");
+        return '<tr class="fc-reg"><th class="fc-name" scope="row" title="' + escapeHtml(x.tx.note || cat.name) + '">' +
+          '<span class="fc-reg-date">' + escapeHtml(formatShortDate(x.tx.date)) + '</span>' +
+          '<span class="cat-dot" style="background:' + safeColor(cat.color) + '"></span>' + escapeHtml(x.tx.note || cat.name) +
+          (x.tx.recurringId ? '<span class="tx-badge">ricorrente</span>' : '') + '</th>' + cells + '</tr>';
+      }).join("");
+    }
     function actualRow(label, list) {
       return '<tr class="fc-actual"><th class="fc-name" scope="row">' + label + '</th>' +
         list.map(function (v) { return '<td class="fc-num num">' + (v > 0 ? formatMoney(v) : "—") + '</td>'; }).join("") + '</tr>';
+    }
+    function registeredBlock(kind, label, totals) {
+      return fcState.showRegistered ? registeredRows(kind) : actualRow(label, totals);
     }
     function section(label) { return '<tr class="fc-section"><th class="fc-name" colspan="' + (fc.months.length + 1) + '">' + label + '</th></tr>'; }
     function signed(v) { return '<span class="' + signClass(v) + '">' + signedMoney(v) + '</span>'; }
     return '<div class="card table-card"><div class="fc-scroll"><table class="fc-table"><thead><tr><th class="fc-name"></th>' +
       fc.months.map(function (m) { return '<th class="fc-num">' + fcMonthLabel(m) + '</th>'; }).join("") + '</tr></thead><tbody>' +
-      section("Entrate") + itemRows("income") + actualRow("Già registrate", fc.actualIncome) +
+      section("Entrate") + itemRows("income") + registeredBlock("income", "Già registrate", fc.actualIncome) +
       sumRow("Totale entrate", fc.income.map(formatMoney)) +
-      section("Uscite") + itemRows("expense") + actualRow("Già registrate", fc.actualExpense) +
+      section("Uscite") + itemRows("expense") + registeredBlock("expense", "Già registrate", fc.actualExpense) +
       sumRow("Totale uscite", fc.expense.map(formatMoney)) +
       sumRow("Saldo del mese", fc.net.map(signed), "fc-net") +
       sumRow("Saldo progressivo", fc.running.map(signed), "fc-running") +
@@ -2456,8 +2498,16 @@ import { FIREBASE_CONFIG } from "./firebase-config.js";
             '<span class="num' + (allSkipped ? " fc-skipped" : "") + '">' + (kind === "income" ? "+" : "−") + formatMoney(allSkipped ? c.occs[0].amount : c.total) + '</span></button>';
         }).join("");
       }
-      var extra = (fc.actualIncome[i] > 0 ? '<div class="fc-line static"><span class="fc-line-name">Entrate già registrate</span><span class="num">+' + formatMoney(fc.actualIncome[i]) + '</span></div>' : "") +
-        (fc.actualExpense[i] > 0 ? '<div class="fc-line static"><span class="fc-line-name">Uscite già registrate</span><span class="num">−' + formatMoney(fc.actualExpense[i]) + '</span></div>' : "");
+      function registeredLines(kind) {
+        return fc.registered[kind].filter(function (x) { return x.idx === i; }).map(function (x) {
+          var cat = catByslug(x.tx.category);
+          return '<button type="button" class="fc-line fc-reg-line" data-tx="' + escapeHtml(x.tx.id) + '" data-kind="' + kind + '">' +
+            '<span class="fc-line-name"><span class="fc-reg-date">' + escapeHtml(formatShortDate(x.tx.date)) + '</span>' + escapeHtml(x.tx.note || cat.name) + '</span>' +
+            '<span class="num">' + (kind === "income" ? "+" : "−") + formatMoney(x.tx.amount) + '</span></button>';
+        }).join("");
+      }
+      var regIn = registeredLines("income"), regOut = registeredLines("expense");
+      var extra = (regIn || regOut ? '<div class="fc-line static fc-sub"><span class="fc-line-name">Già registrati</span></div>' + regIn + regOut : "");
       return '<details class="card fc-card"' + (i === 0 ? " open" : "") + '><summary><span class="fc-card-month">' + escapeHtml(capitalize(formatMonthLabel(m))) + '</span>' +
         '<span class="fc-card-net num ' + signClass(fc.net[i]) + '">' + signedMoney(fc.net[i]) + '</span></summary>' +
         '<div class="fc-card-body"><div class="fc-line static total"><span class="fc-line-name">Entrate</span><span class="num">' + formatMoney(fc.income[i]) + '</span></div>' + lines("income") +
@@ -2527,6 +2577,7 @@ import { FIREBASE_CONFIG } from "./firebase-config.js";
 
     var chart = document.getElementById("fcChart");
     if (chart) renderForecastChart(chart, fcLast);
+    document.getElementById("fcShowReg").addEventListener("change", function (e) { fcState.showRegistered = e.target.checked; renderForecast(); });
     document.getElementById("fcMonths").addEventListener("change", function (e) { fcState.months = parseInt(e.target.value, 10); renderForecast(); });
     document.getElementById("fcStart").addEventListener("change", function (e) {
       var v = parseSignedAmount(e.target.value);
@@ -2539,7 +2590,14 @@ import { FIREBASE_CONFIG } from "./firebase-config.js";
     if (back) back.addEventListener("click", function () { setView("recurring"); });
     var goRec = document.getElementById("fcGoRecurring");
     if (goRec) goRec.addEventListener("click", function () { setView("recurring"); });
-    el.querySelectorAll(".fc-cell, .fc-line[data-r]").forEach(function (btn) {
+    el.querySelectorAll("[data-tx]").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        var kind = btn.dataset.kind;
+        var tx = (kind === "income" ? state.incomes : state.expenses).filter(function (x) { return x.id === btn.dataset.tx; })[0];
+        if (tx) openTransactionDetail(tx, kind);
+      });
+    });
+    el.querySelectorAll(".fc-cell[data-r], .fc-line[data-r]").forEach(function (btn) {
       btn.addEventListener("click", function () {
         var row = fcLast.byId[btn.dataset.r];
         if (!row) return;
