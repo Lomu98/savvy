@@ -21,6 +21,22 @@ savvy/
 └── .gitignore
 ```
 
+## Telefono, tablet e desktop
+
+La stessa app si adatta alla larghezza dello schermo (nessun codice separato, cambiano solo layout e viste):
+
+| Larghezza | Layout |
+|---|---|
+| sotto 768px (telefono) | tabbar in basso, pulsante **+** flottante, fogli che salgono dal basso |
+| 768–1199px (tablet) | barra laterale stretta con icone, contenuto a tutta larghezza, fogli come finestre centrate |
+| da 1200px (desktop) | barra laterale estesa, griglie a più colonne, grafici più larghi |
+
+Da 768px in su, in più:
+
+- **Movimenti** è una tabella con ricerca, filtri (tipo, categoria, periodo, importo), ordinamento per colonna, riepilogo dei risultati e azioni di riga (modifica, elimina con doppio clic).
+- **Statistiche** mostra confronti col mese precedente, entrate/uscite degli ultimi 12 mesi, spesa cumulata nel mese (con budget e mese precedente), ciambella per categoria e dettaglio per categoria con lo stato del budget. I grafici hanno tooltip al passaggio del mouse.
+- **Importa / Esporta CSV** (dalla tabella Movimenti). L'export rispetta i filtri attivi ed è pensato per Excel in italiano (`;` come separatore, virgola decimale, UTF-8). L'import riconosce anche `,` e tab, date `gg/mm/aaaa`, importi con segno e file Windows-1252; mostra un'anteprima, salta i movimenti già presenti (stessa data, importo, categoria e nota) e crea le categorie nuove. Colonne: `Data`, `Tipo` (Spesa/Entrata), `Categoria`, `Importo`, `Nota`; senza `Tipo` le spese devono avere importo negativo.
+
 ## 1. Creare il progetto Firebase
 
 1. Vai su [console.firebase.google.com](https://console.firebase.google.com) e accedi con il tuo account Google.

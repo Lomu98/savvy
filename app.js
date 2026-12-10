@@ -9,7 +9,7 @@ import {
 } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js";
 import {
   initializeFirestore, persistentLocalCache, persistentMultipleTabManager,
-  collection, doc, addDoc, setDoc, updateDoc, deleteDoc, writeBatch,
+  collection, doc, addDoc, setDoc, updateDoc, deleteDoc, writeBatch, getDocs,
   onSnapshot, query, where, orderBy
 } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js";
 import { FIREBASE_CONFIG } from "./firebase-config.js";
@@ -95,7 +95,9 @@ import { FIREBASE_CONFIG } from "./firebase-config.js";
     currentMonth: monthKeyFromDate(new Date()),
     currentView: "home",
     listType: "expense",
-    listFilter: "all"
+    listFilter: "all",
+    // Filtri e ordinamento della tabella dei movimenti (schermi larghi).
+    tbl: { type: "all", q: "", cat: "all", min: "", max: "", period: "month", sort: "date", dir: "desc", limit: 100 }
   };
   var toastTimer = null;
 
@@ -235,6 +237,7 @@ import { FIREBASE_CONFIG } from "./firebase-config.js";
     } else {
       currentUser = null;
       unsubscribeAll();
+      state.tbl.period = "month"; // la finestra "tutto lo storico" non sopravvive al logout
       showAuthScreen();
     }
   });
@@ -329,11 +332,16 @@ import { FIREBASE_CONFIG } from "./firebase-config.js";
       }, onSyncError);
     });
   }
-  // Il grafico dell'andamento mostra i 6 mesi fino a quello visualizzato.
+  // Il grafico dell'andamento mostra i 6 mesi fino a quello visualizzato
+  // (12 sugli schermi larghi). Quando serve andare più indietro si allarga
+  // la finestra di altri 6 mesi, così navigare mese per mese non fa
+  // riscaricare i dati a ogni passo.
   function ensureLoadedFrom(month) {
-    var needed = addMonths(month, -5);
-    if (currentUser && loadedFromMonth && needed < loadedFromMonth) subscribeTransactions(needed);
+    var needed = addMonths(month, isWide() ? -11 : -5);
+    if (currentUser && loadedFromMonth && needed < loadedFromMonth) subscribeTransactions(addMonths(needed, -6));
   }
+  // Tutto lo storico (filtro "Tutto" della tabella e controllo dei duplicati).
+  var ALL_HISTORY_FROM = "1900-01";
 
   function subscribeAll() {
     unsubscribeAll();
@@ -546,10 +554,30 @@ import { FIREBASE_CONFIG } from "./firebase-config.js";
   document.querySelectorAll(".tab-btn").forEach(function (btn) {
     btn.addEventListener("click", function () { setView(btn.dataset.view); });
   });
-  document.getElementById("fabAdd").addEventListener("click", function () {
+  function openAddForCurrentView() {
     if (state.currentView === "recurring") { openAddRecurringSheet("expense"); return; }
-    var kind = (state.currentView === "list" && state.listType === "income") ? "income" : "expense";
+    var listKind = isWide() ? state.tbl.type : state.listType;
+    var kind = (state.currentView === "list" && listKind === "income") ? "income" : "expense";
     openAddTransactionSheet(kind);
+  }
+  document.getElementById("fabAdd").addEventListener("click", openAddForCurrentView);
+  document.getElementById("topbarAdd").addEventListener("click", openAddForCurrentView);
+
+  // Da 768px in su l'app diventa una dashboard (barra laterale, tabella,
+  // griglie): il markup delle viste cambia, quindi al superamento della
+  // soglia si ridisegna. Sul telefono resta tutto com'era.
+  var wideMq = window.matchMedia("(min-width: 768px)");
+  function isWide() { return wideMq.matches; }
+  wideMq.addEventListener("change", function () { ensureLoadedFrom(state.currentMonth); renderCurrentView(); });
+  // I grafici SVG si disegnano alla larghezza reale del contenitore.
+  var lastChartWidth = window.innerWidth, resizeTimer = null;
+  window.addEventListener("resize", function () {
+    clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(function () {
+      if (window.innerWidth === lastChartWidth) return;
+      lastChartWidth = window.innerWidth;
+      if (isWide() && state.currentView === "stats") renderStats();
+    }, 150);
   });
 
   function goToMonth(ym) {
@@ -746,6 +774,17 @@ import { FIREBASE_CONFIG } from "./firebase-config.js";
   }
 
   /* ============================= TRANSACTION DETAIL SHEET ============================= */
+  function openEditTransaction(tx, kind) {
+    // Dati salvati del movimento, senza i campi aggiunti lato client.
+    var data = Object.assign({}, tx);
+    delete data.id; delete data._kind;
+    openAddTransactionSheet(kind, {
+      amount: formatAmountInput(tx.amount),
+      date: tx.date,
+      note: tx.note || "",
+      category: tx.category
+    }, { id: tx.id, kind: kind, data: data });
+  }
   function openTransactionDetail(tx, kind) {
     kind = kind || "expense";
     var isIncome = kind === "income";
@@ -764,17 +803,7 @@ import { FIREBASE_CONFIG } from "./firebase-config.js";
       '</div>';
     openSheet(html);
     document.getElementById("cancelDetailBtn").addEventListener("click", closeSheet);
-    document.getElementById("editTxBtn").addEventListener("click", function () {
-      // Dati salvati del movimento, senza i campi aggiunti lato client.
-      var data = Object.assign({}, tx);
-      delete data.id; delete data._kind;
-      openAddTransactionSheet(kind, {
-        amount: formatAmountInput(tx.amount),
-        date: tx.date,
-        note: tx.note || "",
-        category: tx.category
-      }, { id: tx.id, kind: kind, data: data });
-    });
+    document.getElementById("editTxBtn").addEventListener("click", function () { openEditTransaction(tx, kind); });
     wireConfirmButton(document.getElementById("deleteTxBtn"), function () {
       if (isIncome) dbDeleteIncome(tx.id); else dbDeleteExpense(tx.id);
       closeSheet();
@@ -812,8 +841,10 @@ import { FIREBASE_CONFIG } from "./firebase-config.js";
     var remaining = totalBudget - budgetedSpent;
 
     var pendingRecurring = getPendingRecurring();
+    // Sugli schermi larghi i blocchi della Home si dispongono in griglia.
+    var wide = isWide();
 
-    var html = '<div class="card">' +
+    var html = (wide ? '<div class="home-grid"><div class="home-block home-hero">' : '') + '<div class="card">' +
       '<div class="hero-label">Saldo a ' + formatMonthLabel(state.currentMonth) + '</div>' +
       '<div class="hero-amount num ' + signClass(net) + '">' + (net < 0 ? "−" : "") + formatMoney(Math.abs(net)) + '</div>' +
       '<div class="hero-split">' +
@@ -840,12 +871,16 @@ import { FIREBASE_CONFIG } from "./firebase-config.js";
       html += '<div class="banner-cta"><p><strong>' + pendingRecurring.length + '</strong> ' + (pendingRecurring.length === 1 ? "movimento ricorrente" : "movimenti ricorrenti") + ' da aggiungere.</p>' +
         '<button id="goRecurringBanner">Gestisci</button></div>';
     }
+    if (wide) html += '</div>'; // chiude .home-hero
 
-    var topCats = expenseCats.map(function (c) { return { cat: c, amount: bySlug[c.slug] || 0 }; })
+    var allTopCats = expenseCats.map(function (c) { return { cat: c, amount: bySlug[c.slug] || 0 }; })
       .filter(function (x) { return x.amount > 0; })
-      .sort(function (a, b) { return b.amount - a.amount; })
-      .slice(0, 3);
-    if (topCats.length) {
+      .sort(function (a, b) { return b.amount - a.amount; });
+    var topCats = allTopCats.slice(0, 3);
+    if (wide) {
+      html += '<div class="home-block home-cats"><div class="section-title">Categorie principali</div>' +
+        categoryBarsHtml(allTopCats.slice(0, 5), expenseTotal, "Nessuna spesa registrata questo mese.") + '</div>';
+    } else if (topCats.length) {
       html += '<div class="section-title">Categorie principali</div><div class="card">' +
         topCats.map(function (x) {
           return '<div class="mini-cat-row"><span class="cat-dot" style="background:' + safeColor(x.cat.color) + '"></span>' +
@@ -853,14 +888,19 @@ import { FIREBASE_CONFIG } from "./firebase-config.js";
         }).join("") + '</div>';
     }
 
-    var recent = recentTransactions(monthExpenses, monthIncomes, 5);
+    var recentCount = wide ? 8 : 5;
+    var recent = recentTransactions(monthExpenses, monthIncomes, recentCount);
     var totalCount = monthExpenses.length + monthIncomes.length;
+    if (wide) html += '<div class="home-block home-recent">';
     html += '<div class="section-title" style="display:flex;justify-content:space-between;align-items:center">' +
-      '<span>Movimenti recenti</span>' + (totalCount > 5 ? '<button class="link-btn" id="seeAllBtn" style="margin:0">Vedi tutti</button>' : '') + '</div>';
+      '<span>Movimenti recenti</span>' + (totalCount > recentCount ? '<button class="link-btn" id="seeAllBtn" style="margin:0">Vedi tutti</button>' : '') + '</div>';
     if (recent.length) {
       html += '<div class="card">' + recent.map(function (e) { return txRowHtml(e); }).join("") + '</div>';
     } else {
       html += emptyStateHtml("Nessun movimento registrato questo mese.", "Aggiungi il primo movimento", "emptyAddBtn");
+    }
+    if (wide) {
+      html += '</div>' + upcomingRecurringHtml() + '</div>'; // chiude .home-recent e .home-grid
     }
 
     el.innerHTML = html;
@@ -871,6 +911,8 @@ import { FIREBASE_CONFIG } from "./firebase-config.js";
     if (goRecurringBanner) goRecurringBanner.addEventListener("click", function () { setView("recurring"); });
     var seeAllBtn = document.getElementById("seeAllBtn");
     if (seeAllBtn) seeAllBtn.addEventListener("click", function () { setView("list"); });
+    var goRecurringBtn = document.getElementById("goRecurringBtn");
+    if (goRecurringBtn) goRecurringBtn.addEventListener("click", function () { setView("recurring"); });
     var emptyAddBtn = document.getElementById("emptyAddBtn");
     if (emptyAddBtn) emptyAddBtn.addEventListener("click", function () { openAddTransactionSheet("expense"); });
     wireTxRows(el);
@@ -908,6 +950,7 @@ import { FIREBASE_CONFIG } from "./firebase-config.js";
   /* ============================= LIST VIEW ============================= */
   function renderList() {
     var el = document.getElementById("view-list");
+    if (isWide()) { renderTransactionsTable(el); return; }
     var kind = state.listType;
     var isIncome = kind === "income";
     var monthList = isIncome ? incomesForMonth(state.currentMonth) : expensesForMonth(state.currentMonth);
@@ -974,21 +1017,310 @@ import { FIREBASE_CONFIG } from "./firebase-config.js";
     wireTxRows(el);
   }
 
+  /* ============================= TRANSACTIONS TABLE (schermi larghi) ============================= */
+  // Da tablet in su "Movimenti" è una tabella con ricerca, filtri e
+  // ordinamento. Spese ed entrate stanno insieme (filtrabili per tipo).
+  // La barra dei filtri si costruisce una volta sola: i re-render dovuti ai
+  // dati in tempo reale aggiornano solo i risultati, così non si perde il
+  // focus mentre si scrive.
+  var TBL_PERIODS = [
+    { id: "month", label: "Mese selezionato", months: 1 },
+    { id: "3m",    label: "Ultimi 3 mesi",    months: 3 },
+    { id: "12m",   label: "Ultimi 12 mesi",   months: 12 },
+    { id: "all",   label: "Tutto lo storico", months: 0 }
+  ];
+  var TBL_PAGE = 100;
+  var tblSearchTimer = null;
+  var TBL_DEFAULTS = { type: "all", q: "", cat: "all", min: "", max: "", period: "month" };
+  var ICON_EDIT = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>';
+  var ICON_TRASH = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14M10 11v5M14 11v5"/></svg>';
+
+  function normalizeText(s) {
+    return String(s || "").toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "");
+  }
+  function tblFiltersActive() {
+    var t = state.tbl;
+    return Object.keys(TBL_DEFAULTS).some(function (k) { return t[k] !== TBL_DEFAULTS[k]; });
+  }
+
+  // Movimenti che passano i filtri, già ordinati come nella tabella.
+  function tableRows() {
+    var t = state.tbl;
+    var period = TBL_PERIODS.filter(function (p) { return p.id === t.period; })[0] || TBL_PERIODS[0];
+    var from = period.months ? addMonths(state.currentMonth, -(period.months - 1)) : "";
+    var min = t.min === "" ? NaN : parseAmount(t.min);
+    var max = t.max === "" ? NaN : parseAmount(t.max);
+    var q = normalizeText(t.q.trim());
+    var rows = [];
+    function add(list, kind) {
+      list.forEach(function (e) {
+        if (typeof e.date !== "string") return;
+        var m = e.date.slice(0, 7);
+        if (period.months && (m < from || m > state.currentMonth)) return;
+        var amount = Number(e.amount) || 0;
+        if (!isNaN(min) && amount < min) return;
+        if (!isNaN(max) && amount > max) return;
+        if (t.cat !== "all" && e.category !== t.cat) return;
+        if (q && normalizeText((e.note || "") + " " + catByslug(e.category).name).indexOf(q) === -1) return;
+        rows.push(Object.assign({ _kind: kind }, e));
+      });
+    }
+    if (t.type !== "income") add(state.expenses, "expense");
+    if (t.type !== "expense") add(state.incomes, "income");
+
+    var dir = t.dir === "asc" ? 1 : -1;
+    function signed(e) { return (e._kind === "income" ? 1 : -1) * (Number(e.amount) || 0); }
+    function label(e) { return e.note || catByslug(e.category).name; }
+    rows.sort(function (a, b) {
+      var r;
+      if (t.sort === "amount") r = signed(a) - signed(b);
+      else if (t.sort === "category") r = catByslug(a.category).name.localeCompare(catByslug(b.category).name, "it");
+      else if (t.sort === "note") r = label(a).localeCompare(label(b), "it");
+      else r = a.date < b.date ? -1 : a.date > b.date ? 1 : 0;
+      if (r === 0) { var ca = a.createdAt || "", cb = b.createdAt || ""; r = ca < cb ? -1 : ca > cb ? 1 : 0; }
+      return r * dir;
+    });
+    return rows;
+  }
+
+  function tblCatOptionsHtml() {
+    var t = state.tbl;
+    function opts(kind) {
+      return getCategories(kind).map(function (c) {
+        return '<option value="' + escapeHtml(c.slug) + '">' + escapeHtml(c.name) + '</option>';
+      }).join("");
+    }
+    var html = '<option value="all">Tutte le categorie</option>';
+    if (t.type === "expense") return html + opts("expense");
+    if (t.type === "income") return html + opts("income");
+    return html + '<optgroup label="Uscite">' + opts("expense") + '</optgroup><optgroup label="Entrate">' + opts("income") + '</optgroup>';
+  }
+
+  function renderTransactionsTable(el) {
+    if (!el.querySelector(".tx-toolbar")) buildTransactionsTable(el);
+    syncTableToolbar(el);
+    updateTable(el);
+  }
+
+  function buildTransactionsTable(el) {
+    var t = state.tbl;
+    var typeBtn = function (kind, label) {
+      return '<button type="button" class="type-toggle-btn" data-kind="' + kind + '">' + label + '</button>';
+    };
+    el.innerHTML =
+      '<div class="tx-toolbar">' +
+        '<div class="type-toggle" id="tblType" role="group" aria-label="Tipo di movimento">' +
+          typeBtn("all", "Tutti") + typeBtn("expense", "Uscite") + typeBtn("income", "Entrate") + '</div>' +
+        '<label class="tx-search"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>' +
+          '<input type="search" id="tblSearch" placeholder="Cerca per nota o categoria" autocomplete="off" aria-label="Cerca movimenti"></label>' +
+        '<button type="button" class="btn-tool" id="tblImport">Importa CSV</button>' +
+        '<button type="button" class="btn-tool" id="tblExport">Esporta CSV</button>' +
+        '<div class="tx-filters">' +
+        '<select class="tx-select" id="tblCat" aria-label="Categoria"></select>' +
+        '<select class="tx-select" id="tblPeriod" aria-label="Periodo">' +
+          TBL_PERIODS.map(function (p) { return '<option value="' + p.id + '">' + p.label + '</option>'; }).join("") + '</select>' +
+        '<div class="tx-range" role="group" aria-label="Intervallo di importo">' +
+          '<input type="text" inputmode="decimal" id="tblMin" placeholder="Da €" autocomplete="off" aria-label="Importo minimo">' +
+          '<span aria-hidden="true">–</span>' +
+          '<input type="text" inputmode="decimal" id="tblMax" placeholder="A €" autocomplete="off" aria-label="Importo massimo"></div>' +
+        '<button type="button" class="link-btn" id="tblReset" hidden>Azzera filtri</button>' +
+        '</div>' +
+      '</div>' +
+      '<div class="tx-summary" id="tblSummary" aria-live="polite"></div>' +
+      '<div id="tblResults"></div>';
+
+    function refresh() { t.limit = TBL_PAGE; updateTable(el); }
+    function debounced(fn) { clearTimeout(tblSearchTimer); tblSearchTimer = setTimeout(fn, 140); }
+
+    el.querySelectorAll("#tblType .type-toggle-btn").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        t.type = btn.dataset.kind;
+        // Una categoria di un altro tipo non avrebbe risultati.
+        if (t.cat !== "all" && t.type !== "all" && getCategories(t.type).every(function (c) { return c.slug !== t.cat; })) t.cat = "all";
+        syncTableToolbar(el);
+        refresh();
+      });
+    });
+    el.querySelector("#tblSearch").addEventListener("input", function (e) {
+      var v = e.target.value;
+      debounced(function () { t.q = v; refresh(); });
+    });
+    el.querySelector("#tblCat").addEventListener("change", function (e) { t.cat = e.target.value; refresh(); });
+    el.querySelector("#tblPeriod").addEventListener("change", function (e) {
+      t.period = e.target.value;
+      // I movimenti si scaricano da una certa data in poi: per periodi più
+      // lunghi di quelli già caricati la finestra va allargata.
+      if (t.period === "all") {
+        if (loadedFromMonth !== ALL_HISTORY_FROM) subscribeTransactions(ALL_HISTORY_FROM);
+      } else {
+        ensureLoadedFrom(state.currentMonth);
+      }
+      refresh();
+    });
+    ["tblMin", "tblMax"].forEach(function (id) {
+      el.querySelector("#" + id).addEventListener("input", function (e) {
+        var v = e.target.value;
+        debounced(function () { t[id === "tblMin" ? "min" : "max"] = v; refresh(); });
+      });
+    });
+    el.querySelector("#tblReset").addEventListener("click", function () {
+      Object.assign(t, TBL_DEFAULTS);
+      syncTableToolbar(el);
+      refresh();
+    });
+    el.querySelector("#tblImport").addEventListener("click", openImportPicker);
+    el.querySelector("#tblExport").addEventListener("click", function () {
+      var rows = tableRows();
+      if (!rows.length) { showToast("Nessun movimento da esportare."); return; }
+      exportTransactionsCsv(rows);
+    });
+
+    el.querySelector("#tblResults").addEventListener("click", function (e) {
+      var sortBtn = e.target.closest("[data-sort]");
+      if (sortBtn) {
+        var key = sortBtn.dataset.sort;
+        if (t.sort === key) t.dir = t.dir === "asc" ? "desc" : "asc";
+        else { t.sort = key; t.dir = (key === "date" || key === "amount") ? "desc" : "asc"; }
+        updateTable(el);
+        var again = el.querySelector('#tblResults [data-sort="' + key + '"]');
+        if (again) again.focus({ preventScroll: true });
+        return;
+      }
+      if (e.target.closest("[data-more]")) { t.limit += TBL_PAGE; updateTable(el); return; }
+
+      var tr = e.target.closest("tr[data-id]");
+      if (!tr) return;
+      var kind = tr.dataset.kind;
+      var tx = (kind === "income" ? state.incomes : state.expenses).filter(function (x) { return x.id === tr.dataset.id; })[0];
+      if (!tx) return;
+      var act = e.target.closest("[data-act]");
+      var what = act && act.dataset.act;
+      if (what === "edit") { openEditTransaction(tx, kind); return; }
+      if (what === "del") {
+        // Come nei fogli: il primo clic arma, il secondo conferma.
+        if (act.dataset.armed === "1") {
+          if (kind === "income") dbDeleteIncome(tx.id); else dbDeleteExpense(tx.id);
+          showToast(kind === "income" ? "Entrata eliminata" : "Spesa eliminata");
+          return;
+        }
+        act.dataset.armed = "1";
+        act.classList.add("armed");
+        act.setAttribute("aria-label", "Conferma l'eliminazione");
+        setTimeout(function () {
+          if (!document.body.contains(act)) return;
+          act.dataset.armed = "";
+          act.classList.remove("armed");
+          act.setAttribute("aria-label", "Elimina");
+        }, 3000);
+        return;
+      }
+      openTransactionDetail(tx, kind);
+    });
+  }
+
+  // Porta i controlli della barra allo stato corrente (valori, tipo attivo,
+  // elenco categorie), senza toccare quello che l'utente sta scrivendo.
+  function syncTableToolbar(el) {
+    var t = state.tbl;
+    el.querySelectorAll("#tblType .type-toggle-btn").forEach(function (btn) {
+      var active = btn.dataset.kind === t.type;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-pressed", active);
+    });
+    var catSel = el.querySelector("#tblCat");
+    var opts = tblCatOptionsHtml();
+    if (catSel.dataset.sig !== opts) { catSel.innerHTML = opts; catSel.dataset.sig = opts; }
+    catSel.value = t.cat;
+    el.querySelector("#tblPeriod").value = t.period;
+    [["tblSearch", t.q], ["tblMin", t.min], ["tblMax", t.max]].forEach(function (p) {
+      var input = el.querySelector("#" + p[0]);
+      if (document.activeElement !== input) input.value = p[1];
+    });
+  }
+
+  function tableRowHtml(e) {
+    var isIncome = e._kind === "income";
+    var cat = catByslug(e.category);
+    var title = escapeHtml(e.note || cat.name);
+    return '<tr data-id="' + escapeHtml(e.id) + '" data-kind="' + e._kind + '">' +
+      '<td class="col-date">' + formatShortDate(e.date) + '</td>' +
+      '<td class="col-note"><button type="button" class="tx-link" data-act="open">' + title + '</button>' +
+        '<span class="tx-sub tbl-cat-sub">' + escapeHtml(cat.name) + '</span></td>' +
+      '<td class="col-cat"><span class="cat-dot" style="background:' + safeColor(cat.color) + '"></span>' + escapeHtml(cat.name) +
+        (e.recurringId ? '<span class="tx-badge">ricorrente</span>' : '') + '</td>' +
+      '<td class="col-amount num' + (isIncome ? " income" : "") + '">' + (isIncome ? "+" : "−") + formatMoney(e.amount) + '</td>' +
+      '<td class="col-actions">' +
+        '<button type="button" class="icon-btn" data-act="edit" aria-label="Modifica" title="Modifica">' + ICON_EDIT + '</button>' +
+        '<button type="button" class="icon-btn danger" data-act="del" aria-label="Elimina" title="Elimina">' + ICON_TRASH + '<span class="armed-label">Conferma</span></button>' +
+      '</td></tr>';
+  }
+
+  function updateTable(el) {
+    var t = state.tbl;
+    var summaryEl = el.querySelector("#tblSummary");
+    var resultsEl = el.querySelector("#tblResults");
+    if (!summaryEl || !resultsEl) return;
+    var rows = tableRows();
+    var income = 0, expense = 0;
+    rows.forEach(function (e) {
+      if (e._kind === "income") income += Number(e.amount) || 0; else expense += Number(e.amount) || 0;
+    });
+    var net = income - expense;
+    summaryEl.innerHTML =
+      '<span><b>' + rows.length + '</b> ' + (rows.length === 1 ? "movimento" : "movimenti") + '</span>' +
+      '<span>Entrate <b class="num income">' + formatMoney(income) + '</b></span>' +
+      '<span>Uscite <b class="num">' + formatMoney(expense) + '</b></span>' +
+      '<span>Saldo <b class="num ' + signClass(net) + '">' + (net < 0 ? "−" : "") + formatMoney(Math.abs(net)) + '</b></span>';
+    el.querySelector("#tblReset").hidden = !tblFiltersActive();
+
+    if (!rows.length) {
+      resultsEl.innerHTML = '<div class="card">' + emptyStateHtml(
+        state.expenses.length + state.incomes.length ? "Nessun movimento corrisponde ai filtri." : "Nessun movimento registrato in questo periodo.",
+        null, null) + '</div>';
+      return;
+    }
+    function th(key, label, cls) {
+      var active = t.sort === key;
+      return '<th class="' + cls + '" aria-sort="' + (active ? (t.dir === "asc" ? "ascending" : "descending") : "none") + '">' +
+        '<button type="button" class="th-btn' + (active ? " active " + t.dir : "") + '" data-sort="' + key + '">' + label + '</button></th>';
+    }
+    var shown = rows.slice(0, t.limit);
+    resultsEl.innerHTML = '<div class="card table-card"><table class="tx-table">' +
+      '<thead><tr>' + th("date", "Data", "col-date") + th("note", "Descrizione", "col-note") + th("category", "Categoria", "col-cat") +
+      th("amount", "Importo", "col-amount") + '<th class="col-actions"><span class="sr-only">Azioni</span></th></tr></thead>' +
+      '<tbody>' + shown.map(tableRowHtml).join("") + '</tbody></table></div>' +
+      (rows.length > shown.length
+        ? '<button type="button" class="btn-ghost table-more" data-more>Mostra altri ' + Math.min(TBL_PAGE, rows.length - shown.length) + ' di ' + (rows.length - shown.length) + ' restanti</button>'
+        : "");
+  }
+
   /* ============================= STATS VIEW ============================= */
-  function categoryBarsHtml(rows, total, emptyMessage) {
-    if (!rows.length) return emptyStateHtml(emptyMessage, null, null);
+  function categoryBarRowsHtml(rows, total) {
     var max = rows[0].amount;
-    return '<div class="card">' + rows.map(function (x) {
+    return rows.map(function (x) {
       var pct = max ? (x.amount / max * 100) : 0;
       var share = total ? (x.amount / total * 100) : 0;
       return '<div class="bar-chart-row">' +
         '<div class="bar-chart-head"><span>' + escapeHtml(x.cat.name) + '</span><span class="num">' + formatMoney(x.amount) + '<span class="pct">' + share.toFixed(0) + '%</span></span></div>' +
         '<div class="bar-track"><div class="bar-fill" style="width:' + pct + '%;background:' + safeColor(x.cat.color) + '"></div></div>' +
         '</div>';
-    }).join("") + '</div>';
+    }).join("");
+  }
+  function categoryBarsHtml(rows, total, emptyMessage) {
+    if (!rows.length) return emptyStateHtml(emptyMessage, null, null);
+    return '<div class="card">' + categoryBarRowsHtml(rows, total) + '</div>';
+  }
+  // Nel mese in corso si divide per i giorni trascorsi, non per quelli
+  // totali; per i mesi futuri la media non ha senso (0 giorni).
+  function daysElapsedIn(ym) {
+    var thisMonth = monthKeyFromDate(new Date());
+    return ym < thisMonth
+      ? daysInMonth(parseInt(ym.slice(0, 4), 10), parseInt(ym.slice(5, 7), 10))
+      : ym === thisMonth ? new Date().getDate() : 0;
   }
   function renderStats() {
     var el = document.getElementById("view-stats");
+    if (isWide()) { renderStatsWide(el); return; }
     var monthExpenses = expensesForMonth(state.currentMonth);
     var monthIncomes = incomesForMonth(state.currentMonth);
     var expenseTotal = totalOf(monthExpenses);
@@ -1002,12 +1334,7 @@ import { FIREBASE_CONFIG } from "./firebase-config.js";
     var incomeRows = getCategories("income").map(function (c) { return { cat: c, amount: bySlugIncome[c.slug] || 0 }; })
       .filter(function (x) { return x.amount > 0; }).sort(function (a, b) { return b.amount - a.amount; });
 
-    // Nel mese in corso si divide per i giorni trascorsi, non per quelli
-    // totali; per i mesi futuri la media non ha senso.
-    var thisMonth = monthKeyFromDate(new Date());
-    var daysElapsed = state.currentMonth < thisMonth
-      ? daysInMonth(parseInt(state.currentMonth.slice(0, 4), 10), parseInt(state.currentMonth.slice(5, 7), 10))
-      : state.currentMonth === thisMonth ? new Date().getDate() : 0;
+    var daysElapsed = daysElapsedIn(state.currentMonth);
     var avgPerDayLabel = daysElapsed ? formatMoney(expenseTotal / daysElapsed) : "—";
 
     var html = '<div class="stat-tiles">' +
@@ -1064,11 +1391,6 @@ import { FIREBASE_CONFIG } from "./firebase-config.js";
     // Linee guida con il relativo valore, così l'ordine di grandezza si
     // legge senza dover toccare i punti. Omesse se non ci sono dati.
     var hasData = expenseTotals.concat(incomeTotals).some(function (v) { return v > 0; });
-    function compactMoney(v) {
-      return v >= 1000
-        ? (v / 1000).toLocaleString("it-IT", { maximumFractionDigits: 1 }) + "k €"
-        : Math.round(v).toLocaleString("it-IT") + " €";
-    }
     var gridLines = [0.33, 0.66, 1].map(function (f) {
       var y = padT + innerH * (1 - f);
       return '<line x1="' + padL + '" y1="' + y.toFixed(1) + '" x2="' + (W - padR) + '" y2="' + y.toFixed(1) + '" stroke="var(--gridline)" stroke-width="1"/>' +
@@ -1125,6 +1447,303 @@ import { FIREBASE_CONFIG } from "./firebase-config.js";
     });
   }
 
+  /* ============================= STATS VIEW (schermi larghi) ============================= */
+  function compactMoney(v) {
+    return v >= 1000
+      ? (v / 1000).toLocaleString("it-IT", { maximumFractionDigits: 1 }) + "k €"
+      : Math.round(v).toLocaleString("it-IT") + " €";
+  }
+  function capitalize(s) { return s.charAt(0).toUpperCase() + s.slice(1); }
+  function signedMoney(n) { return (n < 0 ? "−" : n > 0 ? "+" : "") + formatMoney(Math.abs(n)); }
+
+  // Passo e massimo "tondi" per l'asse verticale (≈ `target` intervalli).
+  function niceScale(maxVal, target) {
+    var raw = maxVal / target;
+    var p = Math.pow(10, Math.floor(Math.log10(raw)));
+    var n = raw / p;
+    var step = (n <= 1 ? 1 : n <= 2 ? 2 : n <= 5 ? 5 : 10) * p;
+    return { step: step, max: step * Math.ceil(maxVal / step - 1e-9) };
+  }
+
+  // Tooltip dei grafici: ogni elemento con data-tip="Titolo|riga|riga" mostra
+  // un fumetto al passaggio del mouse (o al tocco, per 2,5 secondi); con
+  // data-gx sposta anche la linea guida verticale del grafico.
+  function wireChartTips(box) {
+    var tip = document.createElement("div");
+    tip.className = "chart-tip";
+    tip.hidden = true;
+    box.appendChild(tip);
+    var guide = box.querySelector(".chart-guide");
+    var hideTimer = null;
+    function hide() {
+      tip.hidden = true;
+      if (guide) guide.setAttribute("visibility", "hidden");
+    }
+    function show(e) {
+      var target = e.target.closest ? e.target.closest("[data-tip]") : null;
+      if (!target || !box.contains(target)) { hide(); return; }
+      var lines = target.getAttribute("data-tip").split("|");
+      tip.innerHTML = "<strong>" + escapeHtml(lines[0]) + "</strong>" +
+        lines.slice(1).map(function (l) { return "<span>" + escapeHtml(l) + "</span>"; }).join("");
+      tip.hidden = false;
+      var b = box.getBoundingClientRect();
+      var x = e.clientX - b.left, y = e.clientY - b.top;
+      var w = tip.offsetWidth, h = tip.offsetHeight;
+      tip.style.left = Math.max(4, Math.min(x - w / 2, b.width - w - 4)) + "px";
+      tip.style.top = (y - h - 14 < 0 ? y + 18 : y - h - 14) + "px";
+      if (guide) {
+        var gx = target.getAttribute("data-gx");
+        if (gx !== null) {
+          guide.setAttribute("x1", gx); guide.setAttribute("x2", gx);
+          guide.setAttribute("visibility", "visible");
+        } else {
+          guide.setAttribute("visibility", "hidden");
+        }
+      }
+      clearTimeout(hideTimer);
+      if (e.pointerType && e.pointerType !== "mouse") hideTimer = setTimeout(hide, 2500);
+    }
+    box.addEventListener("pointermove", show);
+    box.addEventListener("pointerdown", show);
+    box.addEventListener("pointerleave", function (e) { if (e.pointerType === "mouse") hide(); });
+  }
+
+  // Entrate e uscite affiancate per i 12 mesi che finiscono in `anchor`.
+  function renderMonthlyBars(box, anchor) {
+    var months = [];
+    for (var i = 11; i >= 0; i--) months.push(addMonths(anchor, -i));
+    var inc = months.map(function (m) { return totalOf(incomesForMonth(m)); });
+    var exp = months.map(function (m) { return totalOf(expensesForMonth(m)); });
+    var W = Math.max(300, Math.floor(box.clientWidth)), H = 250;
+    var padL = 46, padR = 6, padT = 12, padB = 28;
+    var innerW = W - padL - padR, innerH = H - padT - padB;
+    var scale = niceScale(Math.max.apply(null, inc.concat(exp).concat([1])), 4);
+    function yAt(v) { return padT + innerH - v / scale.max * innerH; }
+    var slot = innerW / months.length;
+    var bw = Math.max(4, Math.min(20, slot * 0.3)), gap = 3;
+    var out = "";
+    for (var v = 0; v <= scale.max + 1e-9; v += scale.step) {
+      var gy = yAt(v).toFixed(1);
+      out += '<line x1="' + padL + '" x2="' + (W - padR) + '" y1="' + gy + '" y2="' + gy + '" stroke="' + (v === 0 ? "var(--baseline)" : "var(--gridline)") + '"/>' +
+        '<text x="' + (padL - 8) + '" y="' + (Number(gy) + 3.5) + '" text-anchor="end" class="chart-axis">' + compactMoney(v) + '</text>';
+    }
+    // Il mese selezionato è l'ultimo: ha uno sfondo di evidenza.
+    out += '<rect x="' + (padL + slot * 11 + 2).toFixed(1) + '" y="' + padT + '" width="' + (slot - 4).toFixed(1) + '" height="' + innerH + '" rx="6" fill="var(--accent-wash)"/>';
+    var summary = [];
+    months.forEach(function (m, i) {
+      var cx = padL + slot * i + slot / 2;
+      var label = new Date(parseInt(m.slice(0, 4), 10), parseInt(m.slice(5, 7), 10) - 1, 1)
+        .toLocaleDateString("it-IT", { month: "short" }).replace(".", "");
+      if (m.slice(5, 7) === "01") label += " " + m.slice(2, 4);
+      if (slot >= 34 || i % 2 === 1) out += '<text x="' + cx.toFixed(1) + '" y="' + (H - 8) + '" text-anchor="middle" class="chart-axis">' + label + '</text>';
+      [[inc[i], "var(--good)", -bw - gap / 2], [exp[i], "var(--critical)", gap / 2]].forEach(function (b) {
+        if (b[0] <= 0) return;
+        var top = yAt(b[0]);
+        out += '<rect x="' + (cx + b[2]).toFixed(1) + '" y="' + top.toFixed(1) + '" width="' + bw.toFixed(1) + '" height="' + (padT + innerH - top).toFixed(1) + '" rx="3" fill="' + b[1] + '"/>';
+      });
+      var net = inc[i] - exp[i];
+      var tip = capitalize(formatMonthLabel(m)) + "|Entrate: " + formatMoney(inc[i]) + "|Uscite: " + formatMoney(exp[i]) + "|Saldo: " + signedMoney(net);
+      out += '<rect x="' + (padL + slot * i).toFixed(1) + '" y="' + padT + '" width="' + slot.toFixed(1) + '" height="' + innerH + '" fill="transparent" data-tip="' + escapeHtml(tip) + '"/>';
+      summary.push(capitalize(formatMonthLabel(m)) + ": entrate " + formatMoney(inc[i]) + ", uscite " + formatMoney(exp[i]));
+    });
+    box.innerHTML = '<svg width="' + W + '" height="' + H + '" viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="' +
+      escapeHtml("Entrate e uscite degli ultimi dodici mesi. " + summary.join("; ")) + '">' + out + '</svg>';
+    wireChartTips(box);
+  }
+
+  // Spesa cumulata giorno per giorno, confrontata col mese precedente e con
+  // il budget totale (somma dei limiti impostati).
+  function renderCumulativeChart(box, ym) {
+    var days = daysInMonth(parseInt(ym.slice(0, 4), 10), parseInt(ym.slice(5, 7), 10));
+    var thisMonth = monthKeyFromDate(new Date());
+    var lastDay = ym < thisMonth ? days : ym === thisMonth ? new Date().getDate() : 0;
+    function cumulative(list) {
+      var perDay = [];
+      for (var i = 0; i < days; i++) perDay.push(0);
+      list.forEach(function (e) {
+        var d = Math.min(days, Math.max(1, parseInt(e.date.slice(8, 10), 10) || 1));
+        perDay[d - 1] += Number(e.amount) || 0;
+      });
+      var acc = 0;
+      return perDay.map(function (v) { acc += v; return acc; });
+    }
+    var cur = cumulative(expensesForMonth(ym));
+    var prev = cumulative(expensesForMonth(addMonths(ym, -1)));
+    var budgetTotal = getCategories("expense").reduce(function (s, c) { return s + (state.budgets[c.slug] || 0); }, 0);
+    var curTotal = lastDay ? cur[lastDay - 1] : 0;
+    var maxV = Math.max(curTotal, prev[days - 1], budgetTotal, 1);
+
+    var W = Math.max(300, Math.floor(box.clientWidth)), H = 250;
+    var padL = 46, padR = 12, padT = 14, padB = 28;
+    var innerW = W - padL - padR, innerH = H - padT - padB;
+    var scale = niceScale(maxV, 4);
+    function xAt(d) { return padL + (d - 1) / (days - 1) * innerW; }
+    function yAt(v) { return padT + innerH - v / scale.max * innerH; }
+    function path(series, upTo) {
+      var p = "";
+      for (var d = 1; d <= upTo; d++) p += (d === 1 ? "M" : "L") + xAt(d).toFixed(1) + "," + yAt(series[d - 1]).toFixed(1) + " ";
+      return p;
+    }
+    var out = "";
+    for (var v = 0; v <= scale.max + 1e-9; v += scale.step) {
+      var gy = yAt(v).toFixed(1);
+      out += '<line x1="' + padL + '" x2="' + (W - padR) + '" y1="' + gy + '" y2="' + gy + '" stroke="' + (v === 0 ? "var(--baseline)" : "var(--gridline)") + '"/>' +
+        '<text x="' + (padL - 8) + '" y="' + (Number(gy) + 3.5) + '" text-anchor="end" class="chart-axis">' + compactMoney(v) + '</text>';
+    }
+    // Etichette ogni 5 giorni, più l'ultimo (senza sovrapporsi a quello prima).
+    var ticks = [1, 5, 10, 15, 20, 25].filter(function (d) { return days - d >= 2; });
+    ticks.push(days);
+    ticks.forEach(function (d) {
+      out += '<text x="' + xAt(d).toFixed(1) + '" y="' + (H - 8) + '" text-anchor="middle" class="chart-axis">' + d + '</text>';
+    });
+    if (budgetTotal > 0) {
+      var by = yAt(budgetTotal).toFixed(1);
+      out += '<line x1="' + padL + '" x2="' + (W - padR) + '" y1="' + by + '" y2="' + by + '" stroke="var(--warning)" stroke-width="1.5" stroke-dasharray="6 4"/>' +
+        '<text x="' + (W - padR) + '" y="' + (Number(by) - 6) + '" text-anchor="end" class="chart-axis" style="fill:var(--warning-text)">Budget\u00a0' + compactMoney(budgetTotal) + '</text>';
+    }
+    out += '<path d="' + path(prev, days) + '" fill="none" stroke="var(--ink-muted)" stroke-width="1.75" stroke-dasharray="5 4" stroke-linecap="round" stroke-linejoin="round"/>';
+    if (lastDay) {
+      out += '<path d="' + path(cur, lastDay) + 'L' + xAt(lastDay).toFixed(1) + ',' + yAt(0).toFixed(1) + ' L' + xAt(1).toFixed(1) + ',' + yAt(0).toFixed(1) + ' Z" fill="var(--accent)" opacity="0.12"/>' +
+        '<path d="' + path(cur, lastDay) + '" fill="none" stroke="var(--accent)" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>' +
+        '<circle cx="' + xAt(lastDay).toFixed(1) + '" cy="' + yAt(cur[lastDay - 1]).toFixed(1) + '" r="4.5" fill="var(--accent)"/>';
+    }
+    out += '<line class="chart-guide" y1="' + padT + '" y2="' + (padT + innerH) + '" stroke="var(--baseline)" stroke-width="1" visibility="hidden"/>';
+    var stripW = innerW / (days - 1);
+    for (var d = 1; d <= days; d++) {
+      var tip = "Giorno " + d + "|Questo mese: " + (d <= lastDay ? formatMoney(cur[d - 1]) : "—") + "|Mese precedente: " + formatMoney(prev[d - 1]);
+      out += '<rect x="' + Math.max(padL, xAt(d) - stripW / 2).toFixed(1) + '" y="' + padT + '" width="' + stripW.toFixed(1) + '" height="' + innerH + '" fill="transparent" data-gx="' + xAt(d).toFixed(1) + '" data-tip="' + escapeHtml(tip) + '"/>';
+    }
+    box.innerHTML = '<svg width="' + W + '" height="' + H + '" viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="' +
+      escapeHtml("Spesa cumulata nel mese: " + formatMoney(curTotal) + " finora, " + formatMoney(prev[days - 1]) + " nel mese precedente" +
+        (budgetTotal > 0 ? ", budget totale " + formatMoney(budgetTotal) : "")) + '">' + out + '</svg>';
+    wireChartTips(box);
+  }
+
+  // Ciambella delle uscite per categoria con legenda a fianco.
+  function renderDonut(box, rows, total) {
+    if (!rows.length) { box.innerHTML = emptyStateHtml("Nessuna spesa in questo mese: niente da mostrare ancora.", null, null); return; }
+    var MAX_SLICES = 7;
+    var shown = rows.slice(0, MAX_SLICES);
+    if (rows.length > MAX_SLICES) {
+      shown.push({ cat: { name: "Altre categorie", color: "var(--cat-altro)" }, amount: totalOf(rows.slice(MAX_SLICES)) });
+    }
+    var size = 200, c = size / 2, r = 74, sw = 28, C = 2 * Math.PI * r, offset = 0;
+    var slices = shown.map(function (x) {
+      var len = x.amount / total * C;
+      var dash = Math.max(0.01, len - (shown.length > 1 ? 1.5 : 0));
+      var tip = x.cat.name + "|" + formatMoney(x.amount) + " · " + (x.amount / total * 100).toFixed(0) + "%";
+      var circle = '<circle cx="' + c + '" cy="' + c + '" r="' + r + '" fill="none" stroke="' + safeColor(x.cat.color) + '" stroke-width="' + sw +
+        '" stroke-dasharray="' + dash.toFixed(2) + " " + (C - dash).toFixed(2) + '" stroke-dashoffset="' + (-offset).toFixed(2) +
+        '" transform="rotate(-90 ' + c + " " + c + ')" data-tip="' + escapeHtml(tip) + '"/>';
+      offset += len;
+      return circle;
+    }).join("");
+    var legend = shown.map(function (x) {
+      return '<div class="donut-legend-row"><span class="cat-dot" style="background:' + safeColor(x.cat.color) + '"></span>' +
+        '<span class="donut-legend-name">' + escapeHtml(x.cat.name) + '</span>' +
+        '<span class="num">' + formatMoney(x.amount) + '</span><span class="pct">' + (x.amount / total * 100).toFixed(0) + '%</span></div>';
+    }).join("");
+    box.innerHTML = '<div class="donut-wrap"><div class="donut-chart"><svg width="' + size + '" height="' + size + '" viewBox="0 0 ' + size + " " + size + '" role="img" aria-label="' +
+      escapeHtml("Uscite per categoria: " + shown.map(function (x) { return x.cat.name + " " + formatMoney(x.amount); }).join(", ")) + '">' + slices +
+      '<text x="' + c + '" y="' + (c - 2) + '" text-anchor="middle" class="donut-total num">' + compactMoney(total) + '</text>' +
+      '<text x="' + c + '" y="' + (c + 16) + '" text-anchor="middle" class="chart-axis">uscite</text></svg></div>' +
+      '<div class="donut-legend">' + legend + '</div></div>';
+    wireChartTips(box.querySelector(".donut-chart"));
+  }
+
+  // Variazione in % rispetto al mese precedente; null se non c'è un termine di confronto.
+  function pctChange(cur, prev) { return prev ? (cur - prev) / prev * 100 : null; }
+  // `upIsGood`: per le entrate salire è un bene, per le uscite no.
+  function deltaHtml(cur, prev, upIsGood) {
+    var p = pctChange(cur, prev);
+    if (p === null) return '<div class="stat-delta">— vs mese prec.</div>';
+    var rounded = Math.round(p);
+    if (rounded === 0) return '<div class="stat-delta">Invariato vs mese prec.</div>';
+    return '<div class="stat-delta ' + ((p > 0) === upIsGood ? "good" : "bad") + '">' + (p > 0 ? "▲" : "▼") + " " + Math.abs(rounded) + '% vs mese prec.</div>';
+  }
+
+  function renderStatsWide(el) {
+    var ym = state.currentMonth, prevYm = addMonths(ym, -1);
+    var monthExpenses = expensesForMonth(ym), monthIncomes = incomesForMonth(ym);
+    var expenseTotal = totalOf(monthExpenses), incomeTotal = totalOf(monthIncomes);
+    var net = incomeTotal - expenseTotal;
+    var prevExpenseTotal = totalOf(expensesForMonth(prevYm)), prevIncomeTotal = totalOf(incomesForMonth(prevYm));
+    var prevNet = prevIncomeTotal - prevExpenseTotal;
+    var bySlugExpense = sumByCategory(monthExpenses), bySlugIncome = sumByCategory(monthIncomes);
+    var prevBySlug = sumByCategory(expensesForMonth(prevYm));
+
+    function rowsFor(kind, map) {
+      return getCategories(kind).map(function (c) { return { cat: c, amount: map[c.slug] || 0 }; })
+        .filter(function (x) { return x.amount > 0; }).sort(function (a, b) { return b.amount - a.amount; });
+    }
+    var expenseRows = rowsFor("expense", bySlugExpense);
+    var incomeRows = rowsFor("income", bySlugIncome);
+
+    var daysElapsed = daysElapsedIn(ym);
+    var avgPerDay = daysElapsed ? formatMoney(expenseTotal / daysElapsed) : "—";
+    var savings = incomeTotal > 0 ? Math.round(net / incomeTotal * 100) : null;
+    var netDiff = net - prevNet;
+
+    function tile(label, value, extra, cls) {
+      return '<div class="stat-tile"><div class="stat-tile-label">' + label + '</div>' +
+        '<div class="stat-tile-value num ' + (cls || "") + '">' + value + '</div>' + (extra || "") + '</div>';
+    }
+    var html = '<div class="stats-grid"><div class="stats-kpis">' +
+      tile("Entrate", formatMoney(incomeTotal), deltaHtml(incomeTotal, prevIncomeTotal, true)) +
+      tile("Uscite", formatMoney(expenseTotal), deltaHtml(expenseTotal, prevExpenseTotal, false)) +
+      tile("Saldo", (net < 0 ? "−" : "") + formatMoney(Math.abs(net)),
+        '<div class="stat-delta ' + (netDiff === 0 ? "" : netDiff > 0 ? "good" : "bad") + '">' + (netDiff === 0 ? "Invariato" : (netDiff > 0 ? "▲ " : "▼ ") + formatMoney(Math.abs(netDiff))) + ' vs mese prec.</div>', signClass(net)) +
+      tile("Risparmio", savings === null ? "—" : savings + "%", '<div class="stat-delta">' + (savings === null ? "Nessuna entrata nel mese" : "del reddito del mese") + '</div>', savings === null ? "" : signClass(savings)) +
+      tile("Media/giorno (uscite)", avgPerDay, '<div class="stat-delta">' + (daysElapsed ? "su " + daysElapsed + (daysElapsed === 1 ? " giorno" : " giorni") : "mese non ancora iniziato") + '</div>') +
+      '</div>';
+
+    html += '<section class="card panel span-6"><div class="panel-head"><h4>Entrate e uscite</h4>' +
+      '<div class="trend-legend"><span class="trend-legend-item"><span class="dot income"></span>Entrate</span><span class="trend-legend-item"><span class="dot expense"></span>Uscite</span><span class="panel-sub">ultimi 12 mesi</span></div></div>' +
+      '<div class="chart-box" id="chartMonths"></div></section>';
+    html += '<section class="card panel span-6"><div class="panel-head"><h4>Uscite per categoria</h4></div><div id="chartDonut"></div></section>';
+    html += '<section class="card panel span-6"><div class="panel-head"><h4>Spesa cumulata nel mese</h4>' +
+      '<div class="trend-legend"><span class="trend-legend-item"><span class="line-key"></span>Questo mese</span><span class="trend-legend-item"><span class="line-key dashed"></span>Mese precedente</span></div></div>' +
+      '<div class="chart-box" id="chartCum"></div></section>';
+    html += '<section class="card panel span-6"><div class="panel-head"><h4>Entrate per categoria</h4></div>' +
+      (incomeRows.length ? categoryBarRowsHtml(incomeRows, incomeTotal) : emptyStateHtml("Nessuna entrata in questo mese: niente da mostrare ancora.", null, null)) + '</section>';
+
+    // Dettaglio per categoria, con il confronto col mese prima e il budget.
+    var slugs = getCategories("expense").map(function (c) { return c.slug; })
+      .filter(function (s) { return (bySlugExpense[s] || 0) > 0 || (prevBySlug[s] || 0) > 0; })
+      .sort(function (a, b) { return (bySlugExpense[b] || 0) - (bySlugExpense[a] || 0); });
+    html += '<section class="card panel span-12"><div class="panel-head"><h4>Dettaglio uscite per categoria</h4></div>';
+    if (!slugs.length) {
+      html += emptyStateHtml("Nessuna spesa in questo mese e in quello precedente.", null, null);
+    } else {
+      html += '<div class="table-scroll"><table class="tx-table stats-table"><thead><tr><th>Categoria</th><th class="col-amount">Questo mese</th><th class="col-amount">Quota</th>' +
+        '<th class="col-amount">Mese prec.</th><th class="col-amount">Variazione</th><th class="col-budget">Budget</th></tr></thead><tbody>' +
+        slugs.map(function (s) {
+          var cat = catByslug(s), curV = bySlugExpense[s] || 0, prevV = prevBySlug[s] || 0, diff = curV - prevV;
+          var limit = state.budgets[s] || 0;
+          var budgetCell = limit > 0
+            ? '<span class="status-pill ' + statusForPct(curV / limit) + '">' + Math.round(curV / limit * 100) + '%</span> <span class="budget-of">di ' + formatMoney(limit) + '</span>'
+            : '<span class="budget-of">—</span>';
+          return '<tr><td><span class="cat-dot" style="background:' + safeColor(cat.color) + '"></span>' + escapeHtml(cat.name) + '</td>' +
+            '<td class="col-amount num">' + formatMoney(curV) + '</td>' +
+            '<td class="col-amount num">' + (expenseTotal ? Math.round(curV / expenseTotal * 100) + "%" : "—") + '</td>' +
+            '<td class="col-amount num">' + formatMoney(prevV) + '</td>' +
+            '<td class="col-amount num ' + (diff > 0 ? "bad" : diff < 0 ? "good" : "") + '">' + (diff === 0 ? "—" : signedMoney(diff)) + '</td>' +
+            '<td class="col-budget">' + budgetCell + '</td></tr>';
+        }).join("") +
+        '</tbody><tfoot><tr><td>Totale</td><td class="col-amount num">' + formatMoney(expenseTotal) + '</td><td class="col-amount num">100%</td>' +
+        '<td class="col-amount num">' + formatMoney(prevExpenseTotal) + '</td>' +
+        '<td class="col-amount num ' + (expenseTotal > prevExpenseTotal ? "bad" : expenseTotal < prevExpenseTotal ? "good" : "") + '">' +
+          (expenseTotal === prevExpenseTotal ? "—" : signedMoney(expenseTotal - prevExpenseTotal)) + '</td><td></td></tr></tfoot></table></div>';
+    }
+    html += '</section></div>';
+
+    el.innerHTML = html;
+    // I grafici si disegnano dopo l'inserimento: serve la larghezza reale dei contenitori.
+    renderMonthlyBars(document.getElementById("chartMonths"), ym);
+    renderCumulativeChart(document.getElementById("chartCum"), ym);
+    renderDonut(document.getElementById("chartDonut"), expenseRows, expenseTotal);
+  }
+
   /* ============================= BUDGET VIEW ============================= */
   function budgetMeterHtml(limitVal, spent) {
     if (!(limitVal > 0)) return '<div class="budget-meter-line">Speso finora: ' + formatMoney(spent) + ' — nessun limite impostato</div>';
@@ -1155,7 +1774,7 @@ import { FIREBASE_CONFIG } from "./firebase-config.js";
     }
 
     var html = '<p style="font-size:13px;color:var(--ink-secondary);margin-bottom:14px">Imposta un tetto di spesa mensile per categoria. Il limite vale per tutti i mesi.</p>';
-    html += '<div class="card">' + cats.map(function (c) {
+    html += '<div class="card' + (isWide() ? " budget-grid" : "") + '">' + cats.map(function (c) {
       var limitVal = state.budgets[c.slug] || 0;
       return '<div class="budget-row" data-slug="' + escapeHtml(c.slug) + '">' +
         '<div class="budget-row-head"><span class="cat-dot" style="background:' + safeColor(c.color) + '"></span>' +
@@ -1224,6 +1843,30 @@ import { FIREBASE_CONFIG } from "./firebase-config.js";
   }
   function recurringKind(r){ return r.kind === "income" ? "income" : "expense"; }
 
+  // Blocco della Home a schermo largo: le prossime scadenze delle ricorrenti
+  // attive, quelle già scadute (da aggiungere) in testa e in evidenza.
+  function upcomingRecurringHtml() {
+    var today = todayISO();
+    var upcoming = state.recurring.filter(function (r) { return r.active; })
+      .sort(function (a, b) { return getNextDueDate(a) < getNextDueDate(b) ? -1 : 1; })
+      .slice(0, 6);
+    var html = '<div class="home-block home-due"><div class="section-title" style="display:flex;justify-content:space-between;align-items:center">' +
+      '<span>Prossime scadenze</span><button class="link-btn" id="goRecurringBtn" style="margin:0">Gestisci</button></div>';
+    if (!upcoming.length) {
+      return html + emptyStateHtml("Nessuna ricorrente attiva.", null, null) + '</div>';
+    }
+    return html + '<div class="card">' + upcoming.map(function (r) {
+      var cat = catByslug(r.category);
+      var isIncome = recurringKind(r) === "income";
+      var due = getNextDueDate(r);
+      var overdue = due <= today;
+      return '<div class="due-row"><span class="cat-dot" style="background:' + safeColor(cat.color) + '"></span>' +
+        '<span class="tx-main"><span class="tx-title">' + escapeHtml(r.name) + '</span>' +
+        '<span class="tx-sub' + (overdue ? " overdue" : "") + '">' + (overdue ? "Da aggiungere · " : "") + formatShortDate(due) + ' · ' + frequencyLabel(r) + '</span></span>' +
+        '<span class="tx-amount num' + (isIncome ? " income" : "") + '">' + (isIncome ? "+" : "") + formatMoney(r.amount) + '</span></div>';
+    }).join("") + '</div></div>';
+  }
+
   function recurringSectionHtml(title, list, kind, addBtnId, emptyBtnId) {
     var html = '<div class="section-title" style="display:flex;justify-content:space-between;align-items:center"><span>' + title + '</span>' +
       '<button type="button" class="recurring-add-btn" id="' + addBtnId + '" aria-label="' + (kind === "income" ? "Aggiungi entrata ricorrente" : "Aggiungi spesa ricorrente") + '">+ Nuova</button></div>';
@@ -1267,8 +1910,13 @@ import { FIREBASE_CONFIG } from "./firebase-config.js";
         '</div>';
     }
 
+    // Su schermo largo spese ed entrate stanno affiancate.
+    var wide = isWide();
+    if (wide) html += '<div class="rec-cols"><div class="rec-col">';
     html += recurringSectionHtml("Spese ricorrenti", expenseRecurring, "expense", "addRecurringExpBtn", "recurringEmptyAddBtnExpense");
+    if (wide) html += '</div><div class="rec-col">';
     html += recurringSectionHtml("Entrate ricorrenti", incomeRecurring, "income", "addRecurringIncBtn", "recurringEmptyAddBtnIncome");
+    if (wide) html += '</div></div>';
 
     el.innerHTML = html;
 
@@ -1414,6 +2062,324 @@ import { FIREBASE_CONFIG } from "./firebase-config.js";
       dbDeleteRecurring(r.id);
       closeSheet();
       showToast("Ricorrente eliminata");
+    });
+  }
+
+  /* ============================= CSV: ESPORTA / IMPORTA ============================= */
+  // Formato pensato per Excel in italiano: separatore ";", virgola decimale,
+  // UTF-8 con BOM. In importazione si accettano anche "," e tab come
+  // separatori, date gg/mm/aaaa e importi con segno.
+  var CSV_HEADER = ["Data", "Tipo", "Categoria", "Importo", "Nota"];
+  var CSV_MAX_ROWS = 5000, CSV_MAX_BYTES = 5 * 1024 * 1024, CSV_BATCH = 400;
+  var CSV_COLUMNS = {
+    date:     ["data", "date", "giorno"],
+    type:     ["tipo", "type", "tipologia"],
+    category: ["categoria", "category"],
+    amount:   ["importo", "amount", "valore", "totale"],
+    note:     ["nota", "note", "descrizione", "description", "causale", "dettaglio"]
+  };
+
+  function csvCell(v) {
+    var s = String(v == null ? "" : v);
+    // Una cella che inizia con = + - @ verrebbe eseguita come formula da Excel.
+    if (/^[=+\-@\t\r]/.test(s)) s = "'" + s;
+    return /[";\r\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+  }
+  function csvUnprotect(s) { return /^'[=+\-@\t\r]/.test(s) ? s.slice(1) : s; }
+
+  function exportTransactionsCsv(rows) {
+    var lines = [CSV_HEADER.join(";")];
+    rows.forEach(function (e) {
+      lines.push([
+        e.date,
+        e._kind === "income" ? "Entrata" : "Spesa",
+        catByslug(e.category).name,
+        (Number(e.amount) || 0).toFixed(2).replace(".", ","),
+        e.note || ""
+      ].map(csvCell).join(";"));
+    });
+    var blob = new Blob(["﻿" + lines.join("\r\n") + "\r\n"], { type: "text/csv;charset=utf-8" });
+    var a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = "savvy-movimenti-" + todayISO() + ".csv";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(function () { URL.revokeObjectURL(a.href); }, 1000);
+    showToast(rows.length + (rows.length === 1 ? " movimento esportato" : " movimenti esportati"));
+  }
+
+  // Parser CSV con campi tra virgolette (anche con separatori e a capo dentro).
+  function parseCsv(text) {
+    if (text.charCodeAt(0) === 0xFEFF) text = text.slice(1);
+    // Il separatore è il più frequente nella prima riga, fuori dalle virgolette.
+    var counts = { ";": 0, ",": 0, "\t": 0 }, q = false;
+    for (var k = 0; k < text.length; k++) {
+      var ch = text[k];
+      if (ch === '"') q = !q;
+      else if (!q && (ch === "\n" || ch === "\r")) break;
+      else if (!q && counts[ch] !== undefined) counts[ch]++;
+    }
+    var delim = counts[";"] >= counts[","] && counts[";"] >= counts["\t"] ? ";" : counts[","] >= counts["\t"] ? "," : "\t";
+
+    var rows = [], row = [], field = "", inQuotes = false;
+    for (var i = 0; i < text.length; i++) {
+      var c = text[i];
+      if (inQuotes) {
+        if (c === '"') {
+          if (text[i + 1] === '"') { field += '"'; i++; } else inQuotes = false;
+        } else field += c;
+      } else if (c === '"' && field === "") {
+        inQuotes = true;
+      } else if (c === delim) {
+        row.push(field); field = "";
+      } else if (c === "\n" || c === "\r") {
+        if (c === "\r" && text[i + 1] === "\n") i++;
+        row.push(field); rows.push(row); row = []; field = "";
+      } else field += c;
+    }
+    if (field !== "" || row.length) { row.push(field); rows.push(row); }
+    return rows.filter(function (r) { return r.length > 1 || (r[0] || "").trim() !== ""; });
+  }
+
+  function parseCsvDate(s) {
+    s = String(s || "").trim();
+    var y, mo, d, m = /^(\d{4})-(\d{1,2})-(\d{1,2})(?:[T\s].*)?$/.exec(s);
+    if (m) { y = +m[1]; mo = +m[2]; d = +m[3]; }
+    else {
+      m = /^(\d{1,2})[\/.\-](\d{1,2})[\/.\-](\d{4})$/.exec(s);
+      if (!m) return null;
+      d = +m[1]; mo = +m[2]; y = +m[3];
+    }
+    var dt = new Date(y, mo - 1, d);
+    if (y < 1900 || y > 2200 || dt.getFullYear() !== y || dt.getMonth() !== mo - 1 || dt.getDate() !== d) return null;
+    return y + "-" + pad2(mo) + "-" + pad2(d);
+  }
+  function parseCsvKind(s) {
+    var n = normalizeText(s).trim();
+    if (/^(entrat|income|ricav|accredit|in$)/.test(n)) return "income";
+    if (/^(spes|uscit|expense|addebit|out$)/.test(n)) return "expense";
+    return null;
+  }
+  function parseCsvAmount(s) {
+    var t = String(s || "").trim();
+    var negative = /^[-−]/.test(t) || /^\(.*\)$/.test(t);
+    t = t.replace(/^[-−+(]+|\)$/g, "");
+    // "1,234.50" (formato anglosassone): l'ultimo separatore è il punto.
+    if (t.indexOf(",") !== -1 && t.lastIndexOf(".") > t.lastIndexOf(",")) t = t.replace(/,/g, "");
+    var v = parseAmount(t);
+    if (isNaN(v) || v <= 0) return null;
+    return { value: Math.round(v * 100) / 100, negative: negative };
+  }
+  // Una categoria del file è nota (per nome o identificativo) oppure va creata.
+  function resolveCsvCategory(kind, name) {
+    var n = normalizeText(name).trim();
+    if (!n) return { slug: kind === "income" ? "altro-entrata" : "altro" };
+    var hit = getCategories(kind).filter(function (c) {
+      return normalizeText(c.name) === n || c.slug === n || c.slug === slugify(name);
+    })[0];
+    return hit ? { slug: hit.slug } : { create: name.trim().slice(0, 30) };
+  }
+
+  // → { fatal } oppure { rows, errors, newCategories }.
+  function analyzeCsv(text) {
+    var table = parseCsv(text);
+    if (table.length < 2) return { fatal: "Il file non contiene movimenti." };
+    var head = table[0].map(function (h) { return normalizeText(h).trim(); });
+    var col = {};
+    Object.keys(CSV_COLUMNS).forEach(function (key) {
+      var idx = head.findIndex(function (h) { return CSV_COLUMNS[key].indexOf(h) !== -1; });
+      if (idx !== -1) col[key] = idx;
+    });
+    if (col.date === undefined || col.amount === undefined) {
+      return { fatal: "Intestazioni non riconosciute: servono almeno le colonne «Data» e «Importo» (poi «Tipo», «Categoria» e «Nota»)." };
+    }
+    if (table.length - 1 > CSV_MAX_ROWS) return { fatal: "Il file ha troppe righe (massimo " + CSV_MAX_ROWS + ")." };
+
+    function cell(r, key) { return col[key] === undefined ? "" : String(r[col[key]] || "").trim(); }
+    var rows = [], errors = [];
+    for (var i = 1; i < table.length; i++) {
+      var r = table[i], line = i + 1;
+      var date = parseCsvDate(cell(r, "date"));
+      if (!date) { errors.push("Riga " + line + ": data non valida"); continue; }
+      var amt = parseCsvAmount(cell(r, "amount"));
+      if (!amt) { errors.push("Riga " + line + ": importo non valido"); continue; }
+      var kind;
+      if (col.type === undefined) kind = amt.negative ? "expense" : "income";
+      else {
+        kind = parseCsvKind(cell(r, "type"));
+        if (!kind) { errors.push("Riga " + line + ": tipo non riconosciuto (usa Spesa o Entrata)"); continue; }
+      }
+      var catName = csvUnprotect(cell(r, "category"));
+      var resolved = resolveCsvCategory(kind, catName);
+      rows.push({
+        kind: kind, date: date, amount: amt.value, negative: amt.negative,
+        note: csvUnprotect(cell(r, "note")).slice(0, 120),
+        slug: resolved.slug || null, create: resolved.create || null
+      });
+    }
+    // Senza colonna «Tipo» il segno distingue spese ed entrate: se sono tutti
+    // positivi non c'è modo di sapere cosa siano, e indovinare sbaglierebbe.
+    if (col.type === undefined && rows.length && !rows.some(function (x) { return x.negative; })) {
+      return { fatal: "Manca la colonna «Tipo» (Spesa/Entrata): senza, servono importi negativi per le spese." };
+    }
+    var seen = {}, newCategories = [];
+    rows.forEach(function (x) {
+      if (!x.create) return;
+      var key = x.kind + "|" + normalizeText(x.create);
+      if (!seen[key]) { seen[key] = true; newCategories.push(x.create); }
+    });
+    return { rows: rows, errors: errors, newCategories: newCategories };
+  }
+
+  function txKey(kind, date, amount, slug, note) {
+    return [kind, date, Math.round((Number(amount) || 0) * 100), slug, String(note || "").trim()].join("|");
+  }
+  // Segna come duplicati i movimenti del file già presenti (stessa data,
+  // importo, categoria e nota). Chi ha due movimenti identici nello stesso
+  // giorno non ne perde nessuno: ogni esistente "copre" una sola riga.
+  function markDuplicates(rows) {
+    var dates = rows.map(function (r) { return r.date; }).sort();
+    var from = dates[0], to = dates[dates.length - 1];
+    var fetches = ["expenses", "incomes"].map(function (name) {
+      return getDocs(query(userCollection(name), where("date", ">=", from), where("date", "<=", to)))
+        .then(function (snap) { return snap.docs.map(function (d) { return Object.assign({ id: d.id }, d.data()); }); });
+    });
+    return Promise.all(fetches).catch(function () {
+      // Senza rete si ripiega sui movimenti già in memoria.
+      return [state.expenses, state.incomes];
+    }).then(function (lists) {
+      var counts = {};
+      lists.forEach(function (list, idx) {
+        var kind = idx === 0 ? "expense" : "income";
+        list.forEach(function (e) {
+          var key = txKey(kind, e.date, e.amount, e.category, e.note);
+          counts[key] = (counts[key] || 0) + 1;
+        });
+      });
+      rows.forEach(function (r) {
+        r.dup = false;
+        if (!r.slug) return; // categoria nuova: non può esserci già
+        var key = txKey(r.kind, r.date, r.amount, r.slug, r.note);
+        if (counts[key] > 0) { counts[key]--; r.dup = true; }
+      });
+    });
+  }
+
+  function openImportPicker() {
+    var input = document.createElement("input");
+    input.type = "file";
+    input.accept = ".csv,.txt,text/csv,text/plain";
+    input.addEventListener("change", function () {
+      var file = input.files && input.files[0];
+      if (!file) return;
+      if (file.size > CSV_MAX_BYTES) { showToast("File troppo grande (massimo 5 MB)."); return; }
+      var reader = new FileReader();
+      reader.onerror = function () { showToast("Impossibile leggere il file."); };
+      reader.onload = function () {
+        // Excel in italiano salva spesso in Windows-1252 invece che in UTF-8.
+        var text;
+        try { text = new TextDecoder("utf-8", { fatal: true }).decode(reader.result); }
+        catch (e) { text = new TextDecoder("windows-1252").decode(reader.result); }
+        startImport(file.name, text);
+      };
+      reader.readAsArrayBuffer(file);
+    });
+    input.click();
+  }
+
+  function importMessageSheet(title, message) {
+    openSheet('<h3>' + escapeHtml(title) + '</h3><p class="import-note">' + escapeHtml(message) + '</p>' +
+      '<button type="button" class="btn-ghost" id="importCloseBtn">Chiudi</button>');
+    document.getElementById("importCloseBtn").addEventListener("click", closeSheet);
+  }
+
+  function startImport(fileName, text) {
+    var analysis = analyzeCsv(text);
+    if (analysis.fatal) { importMessageSheet("Importazione non possibile", analysis.fatal); return; }
+    if (!analysis.rows.length) {
+      importMessageSheet("Nessun movimento da importare", analysis.errors.length ? analysis.errors.slice(0, 3).join(". ") + "." : "Il file non contiene righe valide.");
+      return;
+    }
+    openSheet('<h3>Importa movimenti</h3><p class="import-note">Analisi del file in corso…</p>');
+    markDuplicates(analysis.rows).then(function () {
+      if (sheetOverlay.hidden) return; // chiuso nel frattempo
+      showImportPreview(fileName, analysis);
+    });
+  }
+
+  function showImportPreview(fileName, analysis) {
+    var fresh = analysis.rows.filter(function (r) { return !r.dup; });
+    var skipped = analysis.rows.length - fresh.length;
+    var income = 0, expense = 0;
+    fresh.forEach(function (r) { if (r.kind === "income") income += r.amount; else expense += r.amount; });
+    function row(label, value, cls) { return '<div class="detail-row"><span>' + label + '</span><span class="' + (cls || "") + '">' + value + '</span></div>'; }
+    var errorsHtml = "";
+    if (analysis.errors.length) {
+      errorsHtml = '<ul class="import-errors">' + analysis.errors.slice(0, 4).map(function (m) { return "<li>" + escapeHtml(m) + "</li>"; }).join("") +
+        (analysis.errors.length > 4 ? "<li>…e altre " + (analysis.errors.length - 4) + "</li>" : "") + '</ul>';
+    }
+    openSheet('<h3>Importa movimenti</h3><p class="import-note">' + escapeHtml(fileName) + '</p>' +
+      row("Da importare", String(fresh.length)) +
+      (fresh.length ? row("Entrate", "+" + formatMoney(income)) + row("Uscite", formatMoney(expense)) : "") +
+      (skipped ? row("Già presenti (saltati)", String(skipped)) : "") +
+      (analysis.errors.length ? row("Righe non valide (saltate)", String(analysis.errors.length), "negative") : "") +
+      errorsHtml +
+      (analysis.newCategories.length ? '<p class="import-note">Verranno create le categorie: ' + escapeHtml(analysis.newCategories.join(", ")) + '.</p>' : "") +
+      '<div style="margin-top:18px; display:flex; flex-direction:column; gap:10px">' +
+      '<button type="button" class="btn-primary" id="importConfirmBtn" style="margin-top:0"' + (fresh.length ? "" : " disabled") + '>Importa ' + fresh.length + (fresh.length === 1 ? " movimento" : " movimenti") + '</button>' +
+      '<button type="button" class="btn-ghost" id="importCancelBtn">Annulla</button></div>');
+    document.getElementById("importCancelBtn").addEventListener("click", closeSheet);
+    document.getElementById("importConfirmBtn").addEventListener("click", function () {
+      this.disabled = true;
+      this.textContent = "Importazione in corso…";
+      commitImport(fresh);
+    });
+  }
+
+  function commitImport(rows) {
+    // Prima le categorie mancanti, una per nome (e tipo).
+    var created = {};
+    rows.forEach(function (r) {
+      if (!r.create) return;
+      var key = r.kind + "|" + normalizeText(r.create);
+      if (!created[key]) {
+        var slug = uniqueCategorySlug(r.create), color = randomCategoryColor();
+        state.customCategories.push({ slug: slug, name: r.create, color: color, kind: r.kind, custom: true });
+        dbAddCategory(slug, r.create, color, r.kind);
+        created[key] = slug;
+      }
+      r.slug = created[key];
+    });
+    // Se il file arriva prima della finestra caricata, la si allarga.
+    var earliest = rows.reduce(function (m, r) { return r.date < m ? r.date : m; }, rows[0].date).slice(0, 7);
+    if (loadedFromMonth && earliest < loadedFromMonth) subscribeTransactions(earliest);
+
+    var now = new Date().toISOString();
+    var writes = [];
+    for (var i = 0; i < rows.length; i += CSV_BATCH) {
+      var batch = writeBatch(dbFs);
+      rows.slice(i, i + CSV_BATCH).forEach(function (r) {
+        batch.set(doc(userCollection(txCollectionName(r.kind))), {
+          amount: r.amount, category: r.slug, date: r.date, note: r.note, recurringId: null, createdAt: now
+        });
+      });
+      writes.push(batch.commit());
+    }
+    var label = rows.length + (rows.length === 1 ? " movimento" : " movimenti");
+    // Offline le scritture restano in coda e partono al ritorno della rete:
+    // non si può aspettarle.
+    if (!navigator.onLine) {
+      closeSheet();
+      showToast(label + " in coda: verranno importati quando torni online.");
+      return;
+    }
+    Promise.all(writes).then(function () {
+      closeSheet();
+      showToast(label + " importati");
+    }, function () {
+      closeSheet();
+      showToast("Importazione non riuscita: controlla la connessione.");
     });
   }
 
